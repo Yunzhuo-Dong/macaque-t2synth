@@ -25,7 +25,9 @@ Pipeline (GAN-MAT analysis, Park et al. 2024, adapted to the macaque):
             * per subject: r of every feature with the same subject's real feature, spin test
               (1000 rotations of parcel centroids on the Yerkes19 sphere); individual
               deviations r(x - m, real - m), m = mean real features of the other folds'
-              subjects; paired Wilcoxon synthetic vs LUT
+              subjects; paired Wilcoxon synthetic vs LUT, and synthetic vs that group template
+              (the other folds' mean real map: what any subject is predicted to look like without
+              information about the subject)
 Usage:
     source ganmat_env.sh
     Y=/path/to/fsaverage_LR32k          # MacaqueYerkes19_v1.2.*.32k_fs_LR files
@@ -552,6 +554,15 @@ def run_group(a, sp):
                 row[f"{k}_r"], row[f"{k}_p_spin"] = r_spin(F[m][s][k], F["real"][s][k], perms)
                 row[f"{k}_dev_r"], row[f"{k}_dev_p_spin"] = r_spin(F[m][s][k] - Fo[s][k], F["real"][s][k] - Fo[s][k], perms)
             rows.append(row)
+    # group template: the other folds' mean real map / features, i.e. no information about the subject
+    for i, s in enumerate(subs):
+        oth = [j for j, o in enumerate(subs) if fold_of[o] != fold_of[s]]
+        vt = {h: np.nanmean([vmap["real"][j][h] for j in oth], 0) for h in hemis}
+        row = {"subject": s, "fold": fold_of[s], "method": "template", "vertex_r": vr(cat(vt), cat(vmap["real"][i])),
+               "MPC_r": float(np.corrcoef(Zo[s][iu], Z["real"][s][iu])[0, 1])}
+        for k in FEATURES:
+            row[f"{k}_r"], row[f"{k}_p_spin"] = r_spin(Fo[s][k], F["real"][s][k], perms)
+        rows.append(row)
     ind = pd.DataFrame(rows)
     ind.to_csv(os.path.join(wd, "myelin_subject_metrics.csv"), index=False, float_format="%.4f")
 
@@ -572,6 +583,15 @@ def run_group(a, sp):
                       "wilcoxon_p": row["wilcoxon_p"]})
     summ = pd.DataFrame(summ)
     pd.DataFrame(tests).to_csv(os.path.join(wd, "myelin_summary.csv"), index=False, float_format="%.4g")
+    trows = []  # synthetic vs the group template: does the subject's own synthetic map beat the group mean?
+    for c in ["vertex_r"] + [f"{k}_r" for k in FEATURES] + ["MPC_r"]:
+        x = ind[ind.method == "synthetic"].set_index("subject")[c]
+        y = ind[ind.method == "template"].set_index("subject")[c].loc[x.index]
+        trows.append({"metric": c, "synthetic_mean": x.mean(), "synthetic_sd": x.std(), "template_mean": y.mean(),
+                      "template_sd": y.std(), "n_synthetic_better": int((x > y).sum()), "n": len(x),
+                      "wilcoxon_p": stats.wilcoxon(x, y).pvalue})
+    tmpl = pd.DataFrame(trows)
+    tmpl.to_csv(os.path.join(wd, "myelin_vs_template.csv"), index=False, float_format="%.4g")
 
     gF = {m: {k: np.mean([F[m][s][k] for s in subs], 0) for k in FEATURES} for m in METHODS}
     gZ = {m: np.mean([Z[m][s] for s in subs], 0) for m in METHODS}
@@ -656,6 +676,8 @@ def run_group(a, sp):
     with pd.option_context("display.width", 250, "display.max_columns", 20):
         print("\n== individual level: synthetic vs LUT (r with the same subject's real-T2w feature) ==")
         print(summ.to_string(index=False, float_format=lambda x: f"{x:.2g}"))
+        print("\n== synthetic vs group template (other folds' mean real map; no subject information) ==")
+        print(tmpl.to_string(index=False, float_format=lambda x: f"{x:.3g}"))
         print("\n== group-mean features vs group-mean real ==")
         print(grp.round(3).to_string(index=False))
     print(f"\ntables and figures in {wd}")

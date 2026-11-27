@@ -24,8 +24,9 @@ every subject evaluated once as an unseen test subject):
    real T2w: group map r = 0.96 (vertex level) / 0.97 (parcel means), MPC gradient 1 r = 0.93;
    per subject 0.86 (vertex), 0.91 (parcel means), 0.83 (gradient), versus 0.36, 0.10 and
    0.58 for the T1w-only control (19/19 subjects). Individual deviations from the group are
-   reproduced clearly for laminar-profile features (gradient, MPC, skewness: r 0.65–0.71) but
-   only weakly for the mean myelin map (r 0.33).
+   reproduced clearly for laminar-profile features (gradient, MPC, skewness: r 0.65–0.71, and
+   better than a group template), but not for the mean myelin map: there the other subjects'
+   mean map predicts a subject's real map better (r 0.95) than its own synthetic map (0.91).
 
 Model weights are not released (see [Model weights](#model-weights)). Imaging data are not
 included (see [Data](#data)).
@@ -264,6 +265,10 @@ normalising **each image independently**:
 | **beyond-T1 r** | partial correlation of synthetic and real T2w **given T1w intensity**: in the subject and mask, the conditional mean given T1w intensity (256 bins of normalised T1w) is subtracted from both images and the residuals are correlated. Any image that is a function of T1w alone scores 0 by construction (LUT: 0.000, inverted T1w: 0.004) |
 | **T1-explainable R²** (reference row) | share of real-T2w variance explained by T1w intensity in that subject: 1 − Var(residual) / Var(real) |
 | **GM/WM contrast** | (mean_GM − mean_WM)/(mean_GM + mean_WM) on x', with SyN-warped NMT labels (GM = cortical + deep GM); compare with the real T2w value |
+| **MAE per tissue** (CSF / GM / WM) | GAN-MAT definition: each image min-max normalised to [0, 1] inside the mask, mean \|synth − real\| over the voxels of one tissue (SyN-warped NMT labels) |
+| **MAE, min-max** | same min-max normalisation, over the whole mask (the original paper's MAE) |
+| **MAE, min-max P0.1–P99.9** | both images clipped to their own 0.1/99.9th percentiles before min-max |
+| **MAE, calibrated** | synthetic image first given the least-squares scale and offset onto the min-max real image, i.e. global intensity calibration removed |
 
 Percentile normalisation is used instead of min–max normalisation because min–max depends
 on the single darkest and brightest voxel of each image (vessels, fluid), which made the
@@ -300,6 +305,35 @@ T1w intensity explains 25 % of the real T2w variance in the whole brain and 33 %
 (T1-explainable R²): the shared-field T2w keeps a smooth intensity component that no
 voxel-wise function of T1w can produce.
 
+**MAE by tissue and by normalisation** (`MAE_paper_*` columns of `results/cv_summary.csv`).
+Mean ± SD over 19 subjects; in brackets, subjects in which the fine-tuned model has the lower
+error than the LUT / the inverted T1w.
+
+| Region | MAE definition | Fine-tuned | T1w LUT | Inverted T1w |
+|---|---|---|---|---|
+| Whole brain | percentile (main) | **0.076 ± 0.007** | 0.220 ± 0.022 (19/19) | 0.147 ± 0.013 (19/19) |
+| Whole brain | min-max | **0.137 ± 0.017** | 0.164 ± 0.009 (17/19) | 0.211 ± 0.055 (18/19) |
+| Whole brain | min-max P0.1–P99.9 | **0.072 ± 0.011** | 0.213 ± 0.016 (19/19) | 0.111 ± 0.012 (18/19) |
+| Whole brain | calibrated | **0.030 ± 0.002** | 0.054 ± 0.004 (19/19) | 0.055 ± 0.004 (19/19) |
+| CSF | min-max | **0.167 ± 0.019** | 0.255 ± 0.031 (19/19) | 0.253 ± 0.045 (19/19) |
+| Grey matter | min-max | **0.142 ± 0.019** | 0.152 ± 0.009 (12/19, p = 0.055) | 0.194 ± 0.054 (16/19) |
+| White matter | min-max | **0.115 ± 0.016** | 0.133 ± 0.014 (14/19, p = 0.012) | 0.213 ± 0.062 (19/19) |
+| Core | percentile (main) | **0.086 ± 0.010** | 0.192 ± 0.016 (19/19) | 0.132 ± 0.011 (19/19) |
+| Core | min-max | **0.129 ± 0.019** | 0.156 ± 0.008 (16/19) | 0.168 ± 0.043 (16/19) |
+| Core | min-max P0.1–P99.9 | **0.052 ± 0.006** | 0.203 ± 0.016 (19/19) | 0.096 ± 0.008 (19/19) |
+| Core | calibrated | **0.027 ± 0.003** | 0.050 ± 0.005 (19/19) | 0.050 ± 0.004 (19/19) |
+| Core CSF | min-max | **0.170 ± 0.024** | 0.241 ± 0.040 (18/19) | 0.212 ± 0.038 (16/19) |
+| Core grey matter | min-max | **0.133 ± 0.021** | 0.151 ± 0.009 (16/19, p = 0.014) | 0.157 ± 0.042 (13/19, p = 0.023) |
+| Core white matter | min-max | **0.108 ± 0.017** | 0.136 ± 0.014 (17/19) | 0.173 ± 0.047 (19/19) |
+
+Wilcoxon p < 10⁻³ for every comparison without a stated p. The fine-tuned model has the lowest
+mean error in every region and under every definition. The margin over the LUT is smallest in
+grey matter (12/19 subjects, not significant in the whole-brain mask). Per-tissue MAE is only
+available with min-max normalisation, which scales each image by its single darkest and
+brightest voxel; for the whole-mask MAE, removing that dependence (P0.1–P99.9 clipping or
+calibration) turns 17/19 into 19/19, so part of the small GM margin probably reflects the
+normalisation rather than tissue contrast.
+
 **Paired comparison, fine-tuned vs T1w LUT** (subjects in which the fine-tuned model is
 better, Wilcoxon p): MAE, PSNR, Pearson r, SSIM and beyond-T1 r are better in **19/19
 subjects in both masks, p = 4·10⁻⁶**.
@@ -312,7 +346,7 @@ microstructural information. The myelin analysis below tests that directly.
 ## Downstream T1w/T2w myelin analysis
 
 `10_myelin.py`; tables `results/myelin_summary.csv`, `myelin_group_metrics.csv`,
-`myelin_subject_metrics.csv`; figures `docs/figures/myelin_*.png`. The analysis follows the
+`myelin_subject_metrics.csv`, `myelin_vs_template.csv`; figures `docs/figures/myelin_*.png`. The analysis follows the
 GAN-MAT code (`preprocessing.sh`, `MPC.sh`, `build_mpc.py`, `preprocessing.py`), adapted to the
 macaque:
 
@@ -376,6 +410,20 @@ All 19 subjects have p_spin < 0.05 for every synthetic-T2w feature.
 | gradient 1 | **0.695 ± 0.093** | 0.381 ± 0.191 | 19/19 | 4·10⁻⁶ |
 | MPC | **0.654 ± 0.064** | 0.434 ± 0.061 | 19/19 | 4·10⁻⁶ |
 
+**Synthetic T2w vs a group template** (`results/myelin_vs_template.csv`). The template predicts
+every subject's map as the mean real-T2w map of the subjects in the other folds, i.e. without
+any information about the subject. Agreement with the subject's own real map, mean ± SD:
+
+| Feature | Synthetic T2w | Group template | Synthetic better | p |
+|---|---|---|---|---|
+| vertex map r | 0.861 ± 0.026 | 0.826 ± 0.069 | 13/19 | 0.066 |
+| profile mean r (myelin map) | 0.909 ± 0.014 | **0.949 ± 0.029** | **1/19** | 0.001 |
+| profile SD r | **0.887 ± 0.032** | 0.834 ± 0.123 | 14/19 | 0.004 |
+| profile skewness r | **0.835 ± 0.048** | 0.718 ± 0.083 | 17/19 | 4·10⁻⁵ |
+| profile kurtosis r | **0.753 ± 0.074** | 0.709 ± 0.045 | 13/19 | 0.040 |
+| gradient 1 r | **0.828 ± 0.059** | 0.699 ± 0.100 | 17/19 | 2·10⁻⁵ |
+| MPC r | **0.736 ± 0.058** | 0.544 ± 0.118 | 19/19 | 4·10⁻⁶ |
+
 ![Individual level](docs/figures/myelin_individual.png)
 
 ![Parcel myelin maps](docs/figures/myelin_parcel_mean.png)
@@ -390,11 +438,19 @@ All 19 subjects have p_spin < 0.05 for every synthetic-T2w feature.
   way each subject deviates from the group (r 0.65–0.71, all 19 subjects significant). Part of
   this is shared surface geometry and partial volume, which the LUT also captures
   (0.38–0.47); the synthetic T2w adds a consistent 0.2–0.3 on top.
-* The subject-specific part of the **mean myelin map** is reproduced only weakly
-  (r 0.33 ± 0.34, significant in 63 % of subjects). In this cohort individual myelin maps are
-  dominated by the shared group pattern: the mean real map of the other subjects predicts a
-  subject's map at r ≈ 0.95. How much of the real individual deviation is measurement noise is
-  unknown without repeated scans.
+* The subject-specific part of the **mean myelin map** is not demonstrated. Two results show
+  this: (1) the group template — the other subjects' mean map, with no information about the
+  subject — matches a subject's real map better than that subject's synthetic map
+  (r 0.949 vs 0.909, template better in 18/19 subjects, p = 0.001), and at vertex level the
+  synthetic map is not significantly better than the template (0.861 vs 0.826, p = 0.066);
+  (2) after removing the group mean, the synthetic map reproduces the subject's deviations only
+  weakly (r 0.33 ± 0.34, significant in 63 % of subjects; LUT 0.18). The high per-subject
+  r of 0.91 therefore mostly reflects the pattern all macaques share.
+* For laminar-profile features the synthetic T2w does beat the group template (MPC 0.74 vs
+  0.54, 19/19; gradient 1 0.83 vs 0.70, 17/19; skewness 0.84 vs 0.72, 17/19), consistent with
+  the deviation analysis above.
+* How much of the real individual deviation is measurement noise is unknown without repeated
+  scans, so the result is "not demonstrated", not "absent".
 
 ## Comparison with the original GAN-MAT paper
 
