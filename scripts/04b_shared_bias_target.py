@@ -58,7 +58,10 @@ def run_subject(sub, a):
     if os.path.exists(out_npy) and not a.force:
         print(f"[{sub}] done already")
         return
-    man = json.load(open(os.path.join(d, "manifest.json")))
+    mp = os.path.join(d, "manifest.json")
+    man = json.load(open(mp)) if os.path.exists(mp) else {}
+    if "auto_checks" not in man:
+        raise RuntimeError("04_preprocess.py did not finish for this subject (see its log); skipped")
     mimg, mask = load(n("brain_mask.nii.gz"), np.uint8)
     mask = mask > 0
     _, fov = load(n("T2w_fov.nii.gz"), np.uint8)
@@ -98,6 +101,9 @@ def run_subject(sub, a):
     os.remove(tmp)
     save_like(t2g, gimg, g("T2w_grid_sharedF.nii.gz"))
     v = vg > 0
+    if not v.any():
+        raise RuntimeError("valid_grid is empty: the T2w field of view does not cover the brain in the grid "
+                           "(T2w->T1w registration or T2w coverage problem, see qc/qc_02_t2_alignment.png)")
     p999 = float(np.percentile(t2g[v], 99.9))
     tgt = np.full(t2g.shape, -1.0, np.float32)
     tgt[v] = np.clip(2.0 * t2g[v] / p999 - 1.0, -1.0, 1.0)
@@ -118,8 +124,15 @@ def run_subject(sub, a):
 
 def main():
     a = parse_args()
+    failed = {}
     for s in a.subs:
-        run_subject(s, a)
+        try:
+            run_subject(s, a)
+        except Exception as e:  # one bad subject must not stop the others
+            failed[s] = f"{type(e).__name__}: {e}"
+            print(f"[{s}] FAILED {failed[s]}", flush=True)
+    if failed:
+        print(f"\n{len(failed)} subject(s) without a sharedF target: {', '.join(sorted(failed))}")
 
 
 if __name__ == "__main__":

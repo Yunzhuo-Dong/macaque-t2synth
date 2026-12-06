@@ -16,6 +16,19 @@ Design decisions (see project notes):
   * --init scratch trains the same architecture from random weights: the control that shows
     whether human pre-training helps.
 
+Multi-site training (--split, from 18_make_split.py):
+  * one fixed train / val / test split over all sites instead of k folds
+  * --te-channel: a 4th input channel holding the T2w echo time of the target, (TE - 400) / 150,
+    as a constant volume. Sites acquire T2w with TE 305-561 ms, i.e. different T2 contrasts: the
+    channel tells the network which one to produce. With --init official the new channel's
+    first-layer weights start at 0, so training starts exactly from the human GAN-MAT model.
+    At inference the TE is chosen (05_e2_zeroshot.py --te-ms; 307 = UC Davis-like output).
+  * --site-balance sqrt (default with --split): a training pick chooses a site with probability
+    proportional to sqrt(its training subjects), then a subject of that site, so 15 UC Davis
+    animals do not drown sites with 2-6.
+  * validation MAE per site; the best checkpoint minimises the mean over sites.
+  * volumes are kept in memory as float16 (40+ subjects), cast to float32 on the GPU.
+
 Multi-GPU (DistributedDataParallel): launch with torchrun; each GPU takes a different subject per
 step, so one optimiser step sees --nproc_per_node volumes (effective batch = number of GPUs).
 Results are then not directly comparable with single-GPU runs: use one setup for all experiments.
@@ -75,6 +88,12 @@ def parse_args():
                    help="T2w target: separately N4-corrected (04_preprocess.py) or corrected with the T1w's "
                         "own N4 field (04b_shared_bias_target.py; keeps the T1w/T2w myelin contrast)")
     g.add_argument("--allow-unreviewed", action="store_true", help="include subjects whose visual_qc is not PASS")
+    g.add_argument("--site-filter", help="k-fold mode: only subjects whose raw T1w path contains this text "
+                   "(case-insensitive), e.g. ucdavis")
+    g.add_argument("--split", help="multi-site split json from 18_make_split.py (replaces --fold / --k)")
+    g.add_argument("--te-channel", action="store_true", help="add the T2w echo time as a 4th input channel")
+    g.add_argument("--site-balance", choices=["none", "sqrt", "equal"],
+                   help="how training picks are spread over sites (default: sqrt with --split, else none)")
     m = p.add_argument_group("model")
     m.add_argument("--ganmat-root", default=env("GANMAT_ROOT"))
     m.add_argument("--init", choices=["official", "scratch"], default="official")
@@ -105,20 +124,34 @@ def parse_args():
                    help="optimiser steps between resume checkpoints (~2.6 GB each, with Adam state); "
                         "also written at the end. The best model is saved whenever validation improves.")
     a = p.parse_args()
+    if a.te_channel and not a.split:
+        p.error("--te-channel needs --split (the echo times come from the split file)")
+    a.site_balance = a.site_balance or ("sqrt" if a.split else "none")
     a.bn = a.bn or ("frozen" if a.init == "official" else "train")
     a.tag = a.tag or (f"{a.init}_{a.seg}_{a.norm}_{a.train_layers}_lr{a.lr:g}"
                       + (f"_bs{a.batch_size}" if a.batch_size > 1 else "")
                       + ("_cos" if a.lr_schedule == "cosine" else "")
-                      + ("" if a.target == "n4" else f"_{a.target}"))
+                      + ("" if a.target == "n4" else f"_{a.target}")
+                      + ("_ms" if a.split else "") + ("_te" if a.te_channel else ""))
     return a
 
 
+TE_CENTER, TE_SCALE = 400.0, 150.0  # channel value = (TE_ms - 400) / 150
+
+
+def te_value(te_ms):
+    return (float(te_ms) - TE_CENTER) / TE_SCALE
+
+
 # ======================================================================== subjects
-def eligible(prep_root, allow_unreviewed):
+def eligible(prep_root, allow_unreviewed, site_filter=None):
     subs, skipped = [], {}
     for mp in sorted(glob.glob(os.path.join(prep_root, "sub-*", "manifest.json"))):
         s = os.path.basename(os.path.dirname(mp))
         m = json.load(open(mp))
+        raw = m.get("inputs", {}).get("T1w_uncropped", m.get("inputs", {}).get("T1w", ""))
+        if site_filter and site_filter.lower() not in raw.lower():
+            continue  # another site: outside this experiment
         if not m.get("auto_checks_passed"):
             skipped[s] = "auto checks failed or incomplete"
         elif not allow_unreviewed and not str(m.get("visual_qc", "")).upper().startswith("PASS"):
@@ -150,14 +183,18 @@ def get_splits(subs, a):
     return sp, path
 
 
-def load_subject(s, a):
+def load_subject(s, a, te_ms=None):
     g = lambda f: os.path.join(a.prep_root, s, "grid", f)  # noqa: E731
     x, _ = E2.normalise(np.load(g(E2.SEGS[a.seg])), a.norm)
     x = np.ascontiguousarray(x.transpose(3, 0, 1, 2))
+    if a.te_channel:
+        x = np.concatenate([x, np.full((1,) + x.shape[1:], te_value(te_ms), np.float32)])
+    if a.split:  # many subjects in memory: half precision, cast back on the GPU
+        x = x.astype(np.float16)
     tname = "T2w_grid_target.npy" if a.target == "n4" else f"T2w_grid_target_{a.target}.npy"
     if not os.path.exists(g(tname)):
         sys.exit(f"{s}: {tname} missing; run 04b_shared_bias_target.py first")
-    y = np.load(g(tname)).astype(np.float32)[None]
+    y = np.load(g(tname)).astype(np.float16 if a.split else np.float32)[None]
     v = np.asarray(nib.load(g("valid_grid.nii.gz")).dataobj).astype(np.uint8)[None]
     return {"x": x, "y": y, "v": v, "bg": x[:, 0, 0, 0].copy()}  # corner voxel = background
 
@@ -189,14 +226,20 @@ def augment(d, rng, a):
 def build(a, torch, device):
     sys.path.insert(0, os.path.join(a.ganmat_root, "functions", "model"))
     from model import Pix2Pix_3D
-    net = Pix2Pix_3D(in_channels=3, out_channels=1, nker=a.nker)
+    net = Pix2Pix_3D(in_channels=4 if a.te_channel else 3, out_channels=1, nker=a.nker)
     if a.init == "official":
         path = os.path.join(a.ganmat_root, "functions", "model", "model.pth")
         try:
             ck = torch.load(path, map_location="cpu")
         except Exception:  # official checkpoint (trusted) with non-tensor objects
             ck = torch.load(path, map_location="cpu", weights_only=False)
-        net.load_state_dict(ck["netG"])
+        sd = dict(ck["netG"])
+        if a.te_channel:  # first conv: 3 -> 4 input channels, the new one starts at zero
+            own = net.state_dict()
+            for k, v in sd.items():
+                if k in own and v.dim() == 5 and v.shape[1] == 3 and own[k].shape[1] == 4:
+                    sd[k] = torch.cat([v, torch.zeros_like(v[:, :1])], 1)
+        net.load_state_dict(sd)
     else:  # pix2pix initialisation
         for mod in net.modules():
             if isinstance(mod, (torch.nn.Conv3d, torch.nn.ConvTranspose3d)):
@@ -250,7 +293,8 @@ def clean_state(net, wrapped):
 
 # ========================================================================= helpers
 def to_t(arr, torch, device):
-    return torch.from_numpy(arr).unsqueeze(0).to(device, non_blocking=True)
+    t = torch.from_numpy(np.ascontiguousarray(arr)).unsqueeze(0).to(device, non_blocking=True)
+    return t.float() if t.dtype == torch.float16 else t
 
 
 def predict(net, d, torch, device, amp):
@@ -262,9 +306,9 @@ def predict(net, d, torch, device, amp):
 
 def preview(path, d, pred, title):
     c = int(np.argwhere(d["v"][0]).mean(0)[1])  # coronal slice through the brain centre
-    panels = [(d["x"].sum(0)[:, c, :], "input (sum of channels)", None),
+    panels = [(d["x"][:3].astype(np.float32).sum(0)[:, c, :], "input (sum of FAST channels)", None),
               (d["y"][0][:, c, :], "target T2w", (-1, 1)), (pred[:, c, :], "prediction", (-1, 1)),
-              (np.abs(pred - d["y"][0])[:, c, :] * d["v"][0][:, c, :], "|error| in mask", (0, 0.5))]
+              (np.abs(pred - d["y"][0].astype(np.float32))[:, c, :] * d["v"][0][:, c, :], "|error| in mask", (0, 0.5))]
     fig, axes = P.plt.subplots(1, 4, figsize=(15, 4))
     for ax, (img, lab, rng) in zip(axes, panels):
         kw = {"vmin": rng[0], "vmax": rng[1]} if rng else {}
@@ -298,12 +342,29 @@ def main():
     arng = np.random.default_rng(a.seed + 1000 * a.fold + 17 * rank + 1)  # per-rank augmentation
     amp = a.amp == "bf16" and device.type == "cuda"
 
-    if a.overfit:
+    site_of, te_of = {}, {}
+    if a.split:
+        sp = json.load(open(a.split))
+        stem = os.path.splitext(os.path.basename(a.split))[0]
+        if "folds" in sp:  # cross-validation split (18_make_split.py --kfold): one model per --fold
+            split = {k: sp["folds"][a.fold][k] for k in ("train", "val", "test")}
+            stem = f"{stem}_fold{a.fold}"
+        else:
+            split = {k: sp[k] for k in ("train", "val", "test")}
+        if not split["val"]:
+            sys.exit(f"{a.split} has no validation subjects")
+        site_of, te_of = sp["site_of"], sp["te_ms_of"]
+        out = os.path.join(a.out_root, a.tag, stem)
+        log(f"split: {a.split}")
+        for site in sorted(set(site_of.values())):
+            n = [sum(site_of[s] == site for s in split[k]) for k in ("train", "val", "test")]
+            log(f"  {site:14s} train {n[0]:2d}  val {n[1]:2d}  test {n[2]:2d}")
+    elif a.overfit:
         split = {"train": [a.overfit], "val": [a.overfit], "test": []}
         out = os.path.join(a.out_root, a.tag, f"overfit_{a.overfit}")
         a.shift, a.no_flip, a.dropout = 0, True, "off"  # pure capacity check
     else:
-        subs, skipped = eligible(a.prep_root, a.allow_unreviewed)
+        subs, skipped = eligible(a.prep_root, a.allow_unreviewed, a.site_filter)
         for s, why in skipped.items():
             log(f"  excluded {s}: {why}")
         if len(subs) < a.k + a.n_val + 1:
@@ -332,10 +393,21 @@ def main():
     data = {}
     for r in range(world):  # ranks load one after another: avoids simultaneous memory / disk peaks
         if r == rank:
-            data = {s: load_subject(s, a) for s in sorted(set(split["train"]) | set(split["val"]))}
+            data = {s: load_subject(s, a, te_of.get(s)) for s in sorted(set(split["train"]) | set(split["val"]))}
         if ddp:
             dist.barrier()
     log(f"loaded {len(data)} subjects in {time.time() - t0:.0f} s")
+    # training pick probabilities (site balancing)
+    tr = list(split["train"])
+    if a.site_balance == "none" or not site_of:
+        pick_p = None
+    else:
+        n_site = {st: sum(site_of[s] == st for s in tr) for st in set(site_of[s] for s in tr)}
+        w_site = {st: (np.sqrt(n) if a.site_balance == "sqrt" else 1.0) for st, n in n_site.items()}
+        tot = sum(w_site.values())
+        pick_p = np.array([w_site[site_of[s]] / tot / n_site[site_of[s]] for s in tr])
+        for st in sorted(n_site):
+            log(f"  site {st:14s}: {n_site[st]:2d} training subjects, {w_site[st] / tot:.1%} of the picks")
 
     net, wrapped = build(a, torch, device)
     params = [prm for prm in net.parameters() if prm.requires_grad]
@@ -346,7 +418,8 @@ def main():
         f"({world} GPU x {a.batch_size} accumulated)")
 
     meta = {k: v for k, v in vars(a).items()}
-    meta.update(split=split, nker=a.nker, world_size=world, steps_derived=a.steps, val_every_derived=a.val_every)
+    meta.update(split=split, nker=a.nker, world_size=world, steps_derived=a.steps, val_every_derived=a.val_every,
+                te_channel=bool(a.te_channel), te_center=TE_CENTER, te_scale=TE_SCALE, site_of=site_of, te_ms_of=te_of)
     if main_proc:
         json.dump(meta, open(os.path.join(out, "config.json"), "w"), indent=2)
     start, best, best_step = 1, float("inf"), 0
@@ -378,18 +451,26 @@ def main():
         for s in split["val"]:
             pred = predict(core, data[s], torch, device, amp)
             v = data[s]["v"][0] > 0
-            maes.append(float(np.abs(pred - data[s]["y"][0])[v].mean()))
+            maes.append(float(np.abs(pred - data[s]["y"][0].astype(np.float32))[v].mean()))
             if s == split["val"][0]:
                 preview(os.path.join(out, f"preview_step{step:05d}.png"), data[s], pred,
                         f"{a.tag} | {s} | step {step} | val MAE {np.mean(maes):.4f}")
         set_train_modes(core, a, torch)
+        if site_of:  # each site counts once, whatever its number of validation subjects
+            by = {}
+            for s, m_ in zip(split["val"], maes):
+                by.setdefault(site_of[s], []).append(m_)
+            validate.sites = {k: float(np.mean(v)) for k, v in sorted(by.items())}
+            return float(np.mean(list(validate.sites.values()))), maes
+        validate.sites = {}
         return float(np.mean(maes)), maes
 
     if start == 1 and main_proc:
         v0, per = validate(0)
         vw.writerow([0, f"{v0:.5f}", *[f"{x:.5f}" for x in per]])
         vlog.flush()
-        log(f"step     0 | val MAE (before fine-tuning) {v0:.4f}")
+        log(f"step     0 | val MAE (before fine-tuning) {v0:.4f}  "
+            + " ".join(f"{k} {v:.4f}" for k, v in validate.sites.items()))
 
     if ddp:
         dist.barrier()
@@ -398,6 +479,9 @@ def main():
     for step in range(1, a.steps + 1):
         picks = []  # batch_size subjects per rank, from a subject order shared by all ranks
         for _ in range(per_step):
+            if pick_p is not None:
+                picks.append(tr[int(rng.choice(len(tr), p=pick_p))])
+                continue
             if not queue:
                 queue = list(rng.permutation(split["train"]))
             picks.append(queue.pop())
@@ -419,7 +503,7 @@ def main():
             with sync:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
                     pred = net(x)
-                err = (pred.float() - y).abs()
+                err = (pred.float() - y.float()).abs()
                 l_brain, l_bg = err[v].mean(), err[~v].mean()
                 loss = l_brain + a.bg_weight * l_bg
                 (loss / len(mine)).backward()
@@ -457,8 +541,8 @@ def main():
             if step % a.ckpt_every == 0 or step == a.steps:
                 torch.save({"netG": clean_state(core, wrapped), "opt": opt.state_dict(), "step": step,
                             "best": best, "best_step": best_step, "meta": meta}, last_ck)
-            print(f"step {step:5d} | epoch {step * per_step / len(split['train']):6.2f} | val MAE {vm:.4f}{tag}",
-                  flush=True)
+            print(f"step {step:5d} | epoch {step * per_step / len(split['train']):6.2f} | val MAE {vm:.4f}{tag}  "
+                  + " ".join(f"{k} {v:.4f}" for k, v in validate.sites.items()), flush=True)
             if ddp:
                 dist.barrier()
     tlog.close()
@@ -470,7 +554,11 @@ def main():
     json.dump({"best_val_mae": best, "best_step": best_step, "split": split, "tag": a.tag},
               open(os.path.join(out, "summary.json"), "w"), indent=2)
     print(f"\nbest val MAE {best:.4f} at step {best_step}; checkpoint {os.path.join(out, 'ckpt_best.pth')}")
-    if split["test"]:
+    if a.split:
+        print("evaluate the test subjects per site with:\n"
+              f'  "$VENV_PY" 19_eval_multisite.py --split {a.split} --checkpoint {os.path.join(out, "ckpt_best.pth")}'
+              + (f" --fold {a.fold}" if "folds" in json.load(open(a.split)) else ""))
+    elif split["test"]:
         print("evaluate the test subjects in native space with:\n"
               f'  "$VENV_PY" 05_e2_zeroshot.py --subs {" ".join(split["test"])} --checkpoint '
               f'{os.path.join(out, "ckpt_best.pth")} --label E3 --segs {a.seg} --variants {a.norm} '

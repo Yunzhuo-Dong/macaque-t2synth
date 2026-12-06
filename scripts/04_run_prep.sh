@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 04_run_prep.sh — run 04_preprocess.py for several subjects in parallel.
-# Run it inside tmux; one subject takes ~30-40 min with 8 ITK threads.
+# Run it inside tmux; one subject takes roughly 1 hour on AICS-Neuro (estimate).
 #
 # Usage:
 #   tmux new -s prep

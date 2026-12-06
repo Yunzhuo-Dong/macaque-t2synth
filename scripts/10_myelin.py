@@ -7,7 +7,7 @@ Compares three T1w/T2w maps per subject, each from the subject's N4 T1w and:
   synthetic   the fine-tuned model of the fold in which the subject was a test subject
               (trained on that shared-field target; --model-tag)
   LUT         T1w-only control: mean real T2w per T1w-intensity bin, fitted on the fold's
-              training subjects
+              training subjects (UC Davis only; left out with --no-lut and for external sites)
 
 Pipeline (GAN-MAT analysis, Park et al. 2024, adapted to the macaque):
   prepare   Yerkes19 v1.2 32k_fs_LR white / pial surfaces -> NMT v2.1 (ANTs SyN between the
@@ -34,6 +34,16 @@ Usage:
     "$VENV_PY" 10_myelin.py --prepare --yerkes-dir "$Y"
     "$VENV_PY" 10_myelin.py --list-subs | xargs -P 4 -I{} "$VENV_PY" 10_myelin.py --yerkes-dir "$Y" --subs {}
     "$VENV_PY" 10_myelin.py --group --yerkes-dir "$Y"
+  multi-site cross-validation (18_make_split.py --kfold 5, 07 per fold, 19_eval_multisite.py per fold):
+    S=$PROJECT_DIR/derivatives/e5/split_ms_cv5.json
+    PAT="$PROJECT_DIR/derivatives/e5/ms_cv/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/synthT2w_fast_human_matched_native.nii.gz"
+    COMMON="--splits $S --prep-root $PROJECT_DIR/derivatives/prep_nbest --out-root $PROJECT_DIR/derivatives/myelin_ms --no-lut --yerkes-dir $Y"
+    "$VENV_PY" 10_myelin.py $COMMON --prepare
+    "$VENV_PY" 10_myelin.py $COMMON --list-subs | xargs -P 4 -I{} "$VENV_PY" 10_myelin.py $COMMON --synth-pattern "$PAT" --subs {}
+    "$VENV_PY" 10_myelin.py $COMMON --group
+  external site (after 11_external_test.py):
+    "$VENV_PY" 10_myelin.py --site amu --yerkes-dir "$Y"            # subject stage for that site
+    "$VENV_PY" 10_myelin.py --site amu --group --yerkes-dir "$Y"    # vs real; template = all UC Davis
 """
 import argparse
 import glob
@@ -97,14 +107,32 @@ def parse_args():
     p.add_argument("--fwhm-mm", type=float, default=2.0, help="smoothing of the vertex maps")
     p.add_argument("--wall-rings", type=int, default=2, help="vertex rings next to the medial wall left out")
     p.add_argument("--threads", default=env("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "8"))
+    p.add_argument("--no-lut", action="store_true", help="leave out the T1w lookup-table control")
+    p.add_argument("--site", help="external PRIME-DE site evaluated with 11_external_test.py: subject stage "
+                   "uses the ensemble synthetic T2w; group stage compares against the UC Davis template")
+    p.add_argument("--synth-pattern", help="path of each subject's out-of-sample synthetic T2w, with {fold} and "
+                   "{sub}, e.g. a multi-site cross-validation (18_make_split.py --kfold, 19_eval_multisite.py): "
+                   ".../e5/ms_cv/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/" + SYNTH)
     p.add_argument("--force", action="store_true")
     return p.parse_args()
 
 
-def wdir(a):
-    d = os.path.join(a.out_root, "final")
+def compared(a):
+    """Methods compared with the real T2w."""
+    return ["synthetic"] if (a.site or a.no_lut) else ["synthetic", "LUT"]
+
+
+def wdir(a, site=None):
+    d = os.path.join(a.out_root, "final") if not site else os.path.join(a.out_root, "external", site)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def site_subjects(a):
+    f = os.path.join(a.e3_root, "external", a.site, "pairs.json")
+    if not os.path.exists(f):
+        sys.exit(f"{f} missing: run 11_external_test.py --site {a.site} --pick/--prep/--infer/--eval first")
+    return sorted(json.load(open(f)))
 
 
 def splits_of(a):
@@ -271,23 +299,28 @@ def get_lut(fold, train, a):
 
 
 def run_subject(sub, a, sp, surf_nmt):
-    out = os.path.join(wdir(a), sub)
+    out = os.path.join(wdir(a, a.site), sub)
     os.makedirs(out, exist_ok=True)
     res_path = os.path.join(out, "profiles.npz")
     if os.path.exists(res_path) and not a.force:
         print(f"[{sub}] done already")
         return
     t0 = time.time()
-    fold = next(i for i, f in enumerate(sp["folds"]) if sub in f["test"])
     prep = os.path.join(a.prep_root, sub)
-    synth = os.path.join(a.e3_root, a.model_tag, f"fold{fold}", "eval", sub, SYNTH)
+    if a.site:  # external site: ensemble of the five fold models
+        fold = "external"
+        synth = os.path.join(a.e3_root, "external", a.site, "ensemble", sub, SYNTH)
+    else:
+        fold = next(i for i, f in enumerate(sp["folds"]) if sub in f["test"])
+        synth = (a.synth_pattern.format(fold=fold, sub=sub) if a.synth_pattern
+                 else os.path.join(a.e3_root, a.model_tag, f"fold{fold}", "eval", sub, SYNTH))
     for f in (synth, os.path.join(prep, "native", "T2w_brain_sharedF.nii.gz")):
         if not os.path.exists(f):
             sys.exit(f"[{sub}] missing {f}")
     mimg, brain, sl, t2real, t1 = E2.load_native(a.prep_root, sub, "sharedF")
-    T2 = {"real": t2real,
-          "synthetic": (np.asarray(nib.load(synth).dataobj, np.float32)[sl] + 1.0) / 2.0,
-          "LUT": E2.lut_apply(get_lut(fold, sp["folds"][fold]["train"], a), E2.norm01(t1, brain)).astype(np.float32)}
+    T2 = {"real": t2real, "synthetic": (np.asarray(nib.load(synth).dataobj, np.float32)[sl] + 1.0) / 2.0}
+    if "LUT" in compared(a):
+        T2["LUT"] = E2.lut_apply(get_lut(fold, sp["folds"][fold]["train"], a), E2.norm01(t1, brain)).astype(np.float32)
     ratio = {k: ganmat_ratio(t1, v, brain) for k, v in T2.items()}
     aff = mimg.affine.copy()
     aff[:3, 3] = (mimg.affine @ np.r_[[s.start for s in sl], 1])[:3]
@@ -447,11 +480,20 @@ def hcp_panel(vals, disp, lo, hi, title, path):
 
 # ===================================================================== group
 def run_group(a, sp):
-    wd = wdir(a)
-    subs = [s for s in sp["subjects"] if os.path.exists(os.path.join(wd, s, "profiles.npz"))]
+    wd = wdir(a, a.site)
+    fin = wdir(a)
+    comp = compared(a)
+    meths = ["real"] + comp
+    pool = site_subjects(a) if a.site else sp["subjects"]
+    subs = [s for s in pool if os.path.exists(os.path.join(wd, s, "profiles.npz"))]
     if len(subs) < 3:
         sys.exit("need at least three finished subjects")
     data = {s: dict(np.load(os.path.join(wd, s, "profiles.npz"))) for s in subs}
+    # template subjects: other folds of UC Davis (own cohort) or all of UC Davis (external site)
+    ref_subs = [s for s in sp["subjects"] if os.path.exists(os.path.join(fin, s, "profiles.npz"))] if a.site else subs
+    if a.site and len(ref_subs) < 3:
+        sys.exit("run the UC Davis subject stage first (it provides the template)")
+    ref_data = {s: dict(np.load(os.path.join(fin, s, "profiles.npz"))) for s in ref_subs} if a.site else data
     ctx = cortex_mask(a.yerkes_dir)
     hemis = ("lh", "rh")
     geo = {h: read_surf(yfile(a.yerkes_dir, "midthickness", h[0].upper())) for h in hemis}
@@ -464,7 +506,8 @@ def run_group(a, sp):
             ctx[h] &= ~bad
     disp = {h: read_surf(yfile(a.yerkes_dir, "very_inflated", h[0].upper())) for h in hemis}
     sphere = {h: read_surf(yfile(a.yerkes_dir, "sphere", h[0].upper()))[0] for h in hemis}
-    fold_of = {s: next(i for i, f in enumerate(sp["folds"]) if s in f["test"]) for s in subs}
+    fold_of = {s: (next(i for i, f in enumerate(sp["folds"]) if s in f["test"]) if not a.site else -1) for s in subs}
+    fold_of.update({s: next(i for i, f in enumerate(sp["folds"]) if s in f["test"]) for s in ref_subs})
     cat = lambda d: np.r_[d["lh"], d["rh"]]  # noqa: E731
 
     # ---------------- vertex maps (HCP-style)
@@ -485,21 +528,30 @@ def run_group(a, sp):
         return v
 
     vmap = {}
-    for m in METHODS:
+    for m in meths:
         per = []
         for s in subs:
             v = {h: np.where(ctx[h], data[s][f"{h}_{m}"].mean(0), np.nan) for h in hemis}
             mu = np.nanmean(cat(v))
             per.append({h: smooth(v[h] / mu, *geo[h]) for h in hemis})
         vmap[m] = per
-    gmap = {m: {h: np.nanmean([x[h] for x in vmap[m]], 0) for h in hemis} for m in METHODS}
+    gmap = {m: {h: np.nanmean([x[h] for x in vmap[m]], 0) for h in hemis} for m in meths}
+    if a.site:
+        ref_v = []
+        for s in ref_subs:
+            v = {h: np.where(ctx[h], ref_data[s][f"{h}_real"].mean(0), np.nan) for h in hemis}
+            mu = np.nanmean(cat(v))
+            ref_v.append({h: smooth(v[h] / mu, *geo[h]) for h in hemis})
+    else:
+        ref_v = vmap["real"]
+    ref_index = {s: i for i, s in enumerate(ref_subs)}
 
     def vr(x, y):
         ok = np.isfinite(x) & np.isfinite(y)
         return float(np.corrcoef(x[ok], y[ok])[0, 1])
 
     # ---------------- parcels
-    surf_nmt = dict(np.load(os.path.join(wd, "yerkes_surfaces_in_NMT.npz")))
+    surf_nmt = dict(np.load(os.path.join(fin, "yerkes_surfaces_in_NMT.npz")))
     charm = sorted(glob.glob(os.path.join(a.nmt_dir, "**", "CHARM_in_NMT_v*_sym*.nii.gz"), recursive=True))
     if not charm:
         sys.exit(f"no CHARM atlas under {a.nmt_dir}")
@@ -527,24 +579,27 @@ def run_group(a, sp):
         return np.concatenate([parcellate(np.where(ctx[h][None], d[f"{h}_{m}"], np.nan), labs[hemi_of == h], Lh[h])
                                for h in hemis], 1)
 
-    P = {m: {s: parcels(data[s], m) for s in subs} for m in METHODS}
-    _, Zg = features(np.nanmean([P["real"][s] for s in subs], 0))
+    P = {m: {s: parcels(data[s], m) for s in subs} for m in meths}
+    P_ref = {s: parcels(ref_data[s], "real") for s in ref_subs} if a.site else P["real"]
+    _, Zg = features(np.nanmean([P_ref[s] for s in ref_subs], 0))
     g1_ref = gradient1(Zg)
     F, Z = {}, {}
-    for m in METHODS:
+    for m in meths:
         F[m], Z[m] = {}, {}
         for s in subs:
             F[m][s], Z[m][s] = features(P[m][s], g1_ref)
-    # other folds' mean real features (reference for individual deviations)
-    Fo, Zo = {}, {}
+    F_ref = {s: features(P_ref[s], g1_ref) for s in ref_subs} if a.site else {s: (F["real"][s], Z["real"][s]) for s in subs}
+    # template = mean real features of the UC Davis subjects in other folds (all of them for an external site)
+    Fo, Zo, oth_of = {}, {}, {}
     for s in subs:
-        oth = [o for o in subs if fold_of[o] != fold_of[s]]
-        Fo[s] = {k: np.mean([F["real"][o][k] for o in oth], 0) for k in FEATURES}
-        Zo[s] = np.mean([Z["real"][o] for o in oth], 0)
+        oth = [o for o in ref_subs if fold_of[o] != fold_of[s]]
+        oth_of[s] = oth
+        Fo[s] = {k: np.mean([F_ref[o][0][k] for o in oth], 0) for k in FEATURES}
+        Zo[s] = np.mean([F_ref[o][1] for o in oth], 0)
     iu = np.triu_indices(len(labs), 1)
 
     rows = []
-    for m in ("synthetic", "LUT"):
+    for m in comp:
         for i, s in enumerate(subs):
             row = {"subject": s, "fold": fold_of[s], "method": m,
                    "vertex_r": vr(cat(vmap[m][i]), cat(vmap["real"][i])),
@@ -556,31 +611,42 @@ def run_group(a, sp):
             rows.append(row)
     # group template: the other folds' mean real map / features, i.e. no information about the subject
     for i, s in enumerate(subs):
-        oth = [j for j, o in enumerate(subs) if fold_of[o] != fold_of[s]]
-        vt = {h: np.nanmean([vmap["real"][j][h] for j in oth], 0) for h in hemis}
+        vt = {h: np.nanmean([ref_v[ref_index[o]][h] for o in oth_of[s]], 0) for h in hemis}
         row = {"subject": s, "fold": fold_of[s], "method": "template", "vertex_r": vr(cat(vt), cat(vmap["real"][i])),
                "MPC_r": float(np.corrcoef(Zo[s][iu], Z["real"][s][iu])[0, 1])}
         for k in FEATURES:
             row[f"{k}_r"], row[f"{k}_p_spin"] = r_spin(Fo[s][k], F["real"][s][k], perms)
         rows.append(row)
     ind = pd.DataFrame(rows)
+    if sp.get("site_of"):  # multi-site cross-validation: per-site view of the same metrics
+        ind.insert(1, "site", ind["subject"].map(sp["site_of"]))
+        key = ["vertex_r", "mean_r", "G1_r", "MPC_r", "mean_dev_r", "G1_dev_r", "MPC_dev_r"]
+        key = [c for c in key if c in ind]
+        ss = ind.groupby(["site", "method"])[key].mean()
+        ss.insert(0, "n", ind.groupby(["site", "method"])["subject"].nunique())
+        ss.to_csv(os.path.join(wd, "myelin_site_summary.csv"), float_format="%.4f")
+        with pd.option_context("display.width", 200, "display.precision", 3):
+            print("\nper site (mean over subjects):\n" + ss.to_string())
     ind.to_csv(os.path.join(wd, "myelin_subject_metrics.csv"), index=False, float_format="%.4f")
 
     cols = ["vertex_r"] + [f"{k}_r" for k in FEATURES] + ["MPC_r"] + [f"{k}_dev_r" for k in FEATURES] + ["MPC_dev_r"]
     summ, tests = [], []
     for c in cols:
         x = ind[ind.method == "synthetic"].set_index("subject")[c]
-        y = ind[ind.method == "LUT"].set_index("subject")[c].loc[x.index]
         sig = c.replace("_r", "_p_spin")
-        row = {"metric": c, "synthetic": f"{x.mean():.3f} ± {x.std():.3f}", "LUT": f"{y.mean():.3f} ± {y.std():.3f}",
-               "synthetic_better": f"{int((x > y).sum())}/{len(x)}", "wilcoxon_p": stats.wilcoxon(x, y).pvalue}
+        row = {"metric": c, "synthetic": f"{x.mean():.3f} ± {x.std():.3f}"}
+        t = {"metric": c, "synthetic_mean": x.mean(), "synthetic_sd": x.std(), "n": len(x)}
+        if "LUT" in comp:
+            y = ind[ind.method == "LUT"].set_index("subject")[c].loc[x.index]
+            row.update({"LUT": f"{y.mean():.3f} ± {y.std():.3f}", "synthetic_better": f"{int((x > y).sum())}/{len(x)}",
+                        "wilcoxon_p": stats.wilcoxon(x, y).pvalue})
+            t.update({"LUT_mean": y.mean(), "LUT_sd": y.std(), "n_synthetic_better": int((x > y).sum()),
+                      "wilcoxon_p": row["wilcoxon_p"]})
         if sig in ind:
-            for m in ("synthetic", "LUT"):
+            for m in comp:
                 row[f"{m}_p_spin<0.05"] = f"{(ind[ind.method == m][sig] < 0.05).mean():.0%}"
         summ.append(row)
-        tests.append({"metric": c, "synthetic_mean": x.mean(), "synthetic_sd": x.std(), "LUT_mean": y.mean(),
-                      "LUT_sd": y.std(), "n_synthetic_better": int((x > y).sum()), "n": len(x),
-                      "wilcoxon_p": row["wilcoxon_p"]})
+        tests.append(t)
     summ = pd.DataFrame(summ)
     pd.DataFrame(tests).to_csv(os.path.join(wd, "myelin_summary.csv"), index=False, float_format="%.4g")
     trows = []  # synthetic vs the group template: does the subject's own synthetic map beat the group mean?
@@ -593,10 +659,10 @@ def run_group(a, sp):
     tmpl = pd.DataFrame(trows)
     tmpl.to_csv(os.path.join(wd, "myelin_vs_template.csv"), index=False, float_format="%.4g")
 
-    gF = {m: {k: np.mean([F[m][s][k] for s in subs], 0) for k in FEATURES} for m in METHODS}
-    gZ = {m: np.mean([Z[m][s] for s in subs], 0) for m in METHODS}
+    gF = {m: {k: np.mean([F[m][s][k] for s in subs], 0) for k in FEATURES} for m in meths}
+    gZ = {m: np.mean([Z[m][s] for s in subs], 0) for m in meths}
     grp = []
-    for m in ("synthetic", "LUT"):
+    for m in comp:
         row = {"method": m, "vertex_r": vr(cat(gmap[m]), cat(gmap["real"])),
                "MPC_r": float(np.corrcoef(gZ[m][iu], gZ["real"][iu])[0, 1])}
         for k in FEATURES:
@@ -609,8 +675,8 @@ def run_group(a, sp):
     # ---------------- figures
     lo, hi = np.nanpercentile(cat(gmap["real"]), [2, 98])
     surface_grid([(LABELS[m] + ("" if m == "real" else f"\nr = {G.loc[m, 'vertex_r']:.2f}"), gmap[m], lo, hi)
-                  for m in METHODS],
-                 disp, f"T1w/T2w myelin map, group mean of {len(subs)} macaques (vertex level, {a.fwhm_mm:g} mm FWHM)",
+                  for m in meths],
+                 disp, f"T1w/T2w myelin map, group mean of {len(subs)} macaques{' (' + a.site + ')' if a.site else ''} (vertex level, {a.fwhm_mm:g} mm FWHM)",
                  os.path.join(wd, "myelin_surface_maps.png"), "T1w/T2w / subject cortical mean")
     for m in ("real", "synthetic"):
         hcp_panel(gmap[m], disp, lo, hi, f"T1w/T2w myelin map, {LABELS[m]}\n{len(subs)} macaques",
@@ -628,7 +694,7 @@ def run_group(a, sp):
     for k, title, cm in (("mean", "intracortical mean T1w/T2w per parcel", HCP_CMAP),
                          ("G1", "microstructural profile covariance, gradient 1", plt.cm.viridis)):
         rows_ = []
-        for m in METHODS:
+        for m in meths:
             l_, h_ = np.nanpercentile(gF[m][k], [2, 98])
             extra = "" if m == "real" else f"\nr = {G.loc[m, f'{k}_r']:.2f}, p_spin = {G.loc[m, f'{k}_p_spin']:.3f}"
             rows_.append((LABELS[m] + extra, paint(gF[m][k]), l_, h_))
@@ -636,8 +702,8 @@ def run_group(a, sp):
                      os.path.join(wd, f"myelin_parcel_{k}.png"), "low  →  high", cm)
     order = np.argsort(g1_ref)
     vmax = np.percentile(np.abs(gZ["real"][iu]), 98)
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 4.6))
-    for ax, m in zip(axes, METHODS):
+    fig, axes = plt.subplots(1, len(meths), figsize=(4.2 * len(meths), 4.6))
+    for ax, m in zip(axes, meths):
         mm = gZ[m]
         ax.imshow(mm[np.ix_(order, order)], cmap=plt.cm.RdBu_r, vmin=-vmax, vmax=vmax)
         ax.set_title(LABELS[m] + ("" if m == "real" else f"\nr = {G.loc[m, 'MPC_r']:.2f}"), fontsize=10)
@@ -652,16 +718,18 @@ def run_group(a, sp):
         keys = (["vertex"] if kind == "r" else []) + FEATURES + ["MPC"]
         for j, k in enumerate(keys):
             ax = axes[row_i, j]
-            vals = [ind[ind.method == m][f"{k}_{kind}"].values for m in ("synthetic", "LUT")]
+            show = comp + (["template"] if (kind == "r" and len(comp) == 1) else [])
+            vals = [ind[ind.method == m][f"{k}_{kind}"].values for m in show]
             ax.boxplot(vals, widths=0.55, showfliers=False)
             for q, x in enumerate(vals):
                 ax.plot(np.full(len(x), q + 1) + np.random.default_rng(q).uniform(-0.12, 0.12, len(x)), x, ".",
                         ms=5, alpha=0.7, color=("tab:blue", "tab:orange")[q])
-            for s in subs:  # paired lines
-                yy = [ind[(ind.method == m) & (ind.subject == s)][f"{k}_{kind}"].values[0] for m in ("synthetic", "LUT")]
-                ax.plot([1, 2], yy, color="0.75", lw=0.5, zorder=0)
-            ax.set_xticks([1, 2])
-            ax.set_xticklabels(["synthetic", "LUT"])
+            if len(show) == 2:
+                for s in subs:  # paired lines
+                    yy = [ind[(ind.method == m) & (ind.subject == s)][f"{k}_{kind}"].values[0] for m in show]
+                    ax.plot([1, 2], yy, color="0.75", lw=0.5, zorder=0)
+            ax.set_xticks(range(1, len(show) + 1))
+            ax.set_xticklabels(show)
             ax.axhline(0, color="k", lw=0.5)
             ax.set_title(k)
         if kind == "dev_r":
@@ -674,7 +742,7 @@ def run_group(a, sp):
     plt.close(fig)
 
     with pd.option_context("display.width", 250, "display.max_columns", 20):
-        print("\n== individual level: synthetic vs LUT (r with the same subject's real-T2w feature) ==")
+        print(f"\n== individual level: {' vs '.join(comp)} (r with the same subject's real-T2w feature) ==")
         print(summ.to_string(index=False, float_format=lambda x: f"{x:.2g}"))
         print("\n== synthetic vs group template (other folds' mean real map; no subject information) ==")
         print(tmpl.to_string(index=False, float_format=lambda x: f"{x:.3g}"))
@@ -687,7 +755,7 @@ def main():
     a = parse_args()
     sp = splits_of(a)
     if a.list_subs:
-        print("\n".join(sp["subjects"]))
+        print("\n".join(site_subjects(a) if a.site else sp["subjects"]))
         return
     if not a.yerkes_dir:
         sys.exit("--yerkes-dir is required")
@@ -701,7 +769,7 @@ def main():
     if not os.path.exists(path):
         sys.exit("run with --prepare first")
     surf_nmt = dict(np.load(path))
-    for sub in a.subs or sp["subjects"]:
+    for sub in a.subs or (site_subjects(a) if a.site else sp["subjects"]):
         run_subject(sub, a, sp, surf_nmt)
 
 

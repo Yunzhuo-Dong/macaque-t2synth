@@ -103,6 +103,10 @@ def parse_args():
                    help="run even if visual_qc in the prep manifest is not PASS")
     p.add_argument("--mock-model", action="store_true",
                    help="PIPELINE TEST ONLY: replace the generator by a fixed numpy function")
+    p.add_argument("--te-ms", type=float, help="checkpoints trained with --te-channel: T2w echo time to synthesise "
+                   "(default: each subject's own TE from --subjects-table; 307 = UC Davis-like output)")
+    p.add_argument("--subjects-table", default=os.path.join(proj, "derivatives", "nbest", "subjects.tsv"),
+                   help="17_add_site.py table with each subject's T2w echo time")
     p.add_argument("--force", action="store_true")
     return p.parse_args()
 
@@ -155,16 +159,24 @@ class Generator:
             ckpt = torch.load(ckpt_path, map_location=self.device)
         except Exception:  # official / own checkpoint (trusted) saved with non-tensor objects
             ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-        nker = int(ckpt.get("meta", {}).get("nker", 64))
-        self.net = Pix2Pix_3D(in_channels=3, out_channels=1, nker=nker).to(self.device)
+        meta = ckpt.get("meta", {})
+        nker = int(meta.get("nker", 64))
+        self.te_channel = bool(meta.get("te_channel", False))
+        self.te_center, self.te_scale = float(meta.get("te_center", 400.0)), float(meta.get("te_scale", 150.0))
+        self.net = Pix2Pix_3D(in_channels=4 if self.te_channel else 3, out_channels=1, nker=nker).to(self.device)
         print(f"checkpoint: {ckpt_path}")
         self.net.load_state_dict(ckpt["netG"])
         self.net.eval()  # as t2.py: BatchNorm running stats, dropout off
         name = torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else "cpu"
         print(f"generator loaded on {name}")
 
-    def __call__(self, x):
-        """x: (X, Y, Z, 3) normalised -> (X, Y, Z) tanh output."""
+    def __call__(self, x, te_ms=None):
+        """x: (X, Y, Z, 3) normalised -> (X, Y, Z) tanh output. te_ms: for --te-channel models."""
+        if not self.mock and self.te_channel:
+            if te_ms is None:
+                raise RuntimeError("this checkpoint needs a T2w echo time (--te-ms or --subjects-table)")
+            x = np.concatenate([x, np.full(x.shape[:3] + (1,), (te_ms - self.te_center) / self.te_scale, np.float32)],
+                               axis=3)
         if self.mock:
             return np.tanh(0.6 * x[..., 0] + 0.2 * x[..., 1] - 0.4 * x[..., 2] - 0.3).astype(np.float32)
         t = self.torch
@@ -174,6 +186,36 @@ class Generator:
         if self.device.type == "cuda":
             t.cuda.empty_cache()
         return y
+
+
+# ======================================================================= safe writing
+# 2026-12-06: six grid files written during the fold 0/1 CV evaluation were corrupt on disk
+# (gzip "invalid block type" etc.) although the model output in memory was fine; antsApplyTransforms
+# then read them as mostly zeros (MAE ~0.6) or aborted. Every write is now read back and compared.
+def write_verified(y, gref, path, tries=2):
+    for k in range(tries):
+        P.save_like(y, gref, path)
+        try:
+            back = np.asarray(nib.load(path).dataobj, np.float32)
+            if back.shape == y.shape and np.allclose(back, y, atol=1e-5):
+                return
+            why = "content differs from what was written"
+        except Exception as e:  # noqa: BLE001  (zlib.error, EOFError, ...)
+            why = f"unreadable ({e})"
+        print(f"!! {path}: {why} after writing (try {k + 1}/{tries})", flush=True)
+        os.remove(path)
+    raise IOError(f"{path}: could not be written correctly {tries} times; check the disk / file system")
+
+
+def check_native(path, mask_path):
+    """the resampled synthetic T2w must be readable and non-empty inside the brain."""
+    x = np.asarray(nib.load(path).dataobj, np.float32)
+    m = np.asarray(nib.load(mask_path).dataobj) > 0
+    if m.shape == x.shape:
+        zero = float((x[m] == 0).mean())
+        if zero > 0.05 or not np.isfinite(x[m]).all():
+            os.remove(path)
+            raise IOError(f"{path}: {zero:.0%} of the brain is 0 or not finite after antsApplyTransforms; removed")
 
 
 # ======================================================================= metrics
@@ -300,6 +342,18 @@ def run_subject(sub, a, gen, lut=None):
     gref = nib.load(g("grid_ref.nii.gz"))
     info = {"subject": sub, "visual_qc": vqc, "variants": {}, "human_reference": human_reference_stats()}
 
+    te_ms = None
+    if getattr(gen, "te_channel", False):
+        te_ms = a.te_ms
+        if te_ms is None and os.path.exists(a.subjects_table):
+            import csv as _csv
+            for r in _csv.DictReader(open(a.subjects_table), delimiter="\t"):
+                if r["subject"] == sub and r.get("te_ms"):
+                    te_ms = float(r["te_ms"])
+        if te_ms is None:
+            raise RuntimeError(f"{sub}: no T2w echo time (not in {a.subjects_table}); give --te-ms")
+        info["te_ms_requested"] = te_ms
+        print(f"  {sub}: synthesising a T2w with TE {te_ms:g} ms")
     conds = []
     for seg in a.segs:
         if not os.path.exists(g(SEGS[seg])):
@@ -314,11 +368,13 @@ def run_subject(sub, a, gen, lut=None):
                 continue
             x, stats = normalise(ch, v)
             t0 = time.time()
-            y = gen(x)
-            P.save_like(y, gref, os.path.join(out, f"synthT2w_{tag}_grid.nii.gz"))
-            subprocess.run(["antsApplyTransforms", "-d", "3", "-i", os.path.join(out, f"synthT2w_{tag}_grid.nii.gz"),
+            y = gen(x, te_ms)
+            grid_f = os.path.join(out, f"synthT2w_{tag}_grid.nii.gz")
+            write_verified(y, gref, grid_f)
+            subprocess.run(["antsApplyTransforms", "-d", "3", "-i", grid_f,
                             "-r", t1_native, "-t", aff, "-n", "Linear", "--float", "1",
                             "-o", native], check=True, capture_output=True)
+            check_native(native, n("brain_mask.nii.gz"))
             info["variants"][tag] = {"input_stats": stats, "seconds": round(time.time() - t0, 1),
                                      "output_percentiles_1_50_99": np.round(np.percentile(y, [1, 50, 99]), 3).tolist()}
             print(f"  {sub} {tag:20s} input bg {[s['background'] for s in stats]}  "

@@ -4,8 +4,8 @@
 Per subject ("native" = the subject's own T1w voxel grid):
   01  header check (is the T2w grid an exact sub-grid of the T1w grid?) + raw orientation QC
   02  N4 on the whole-head T1w, plus a 0.6 mm copy for registration
-  03  NMT v2 head -> native T1w registration (rigid, affine, SyN)
-  04  brain mask = NMT brainmask warped to native; second N4 inside the mask
+  03  NMT v2 head -> native T1w registration (rigid, affine, SyN)      [skipped with --mask-from]
+  04  brain mask = NMT brainmask warped to native (or --mask-from, e.g. nBEST); second N4 inside the mask
   05  T2w resampled onto the T1w grid; rigid T2w->T1w check; N4 inside the mask
   06  native brain -> NMT affine (12 DOF, brain only; mirrors GAN-MAT's native->MNI step);
       model grid = 256^3, 0.30 mm, LAS, centred on the NMT brain
@@ -61,9 +61,26 @@ def parse_args():
     p.add_argument("--grid-size", type=int, default=256)
     p.add_argument("--grid-spacing", type=float, default=0.30)
     p.add_argument("--reg-spacing", type=float, default=0.6, help="spacing of the registration copies (mm)")
-    p.add_argument("--init", choices=["com", "antsai"], default="com",
-                   help="NMT->native initialisation: centre of mass, or antsAI rotation search")
+    p.add_argument("--init", choices=["com", "antsai", "top"], default="com",
+                   help="NMT->native initialisation: intensity centre of mass; antsAI rotation search; or 'top': "
+                        "match the top of the head and the centre of the upper head (binary mask), which is "
+                        "not pulled by a neck/body in the field of view or by a bright, biased scalp")
+    p.add_argument("--top-slab-mm", type=float, default=50.0, help="--init top: depth of the upper-head slab")
     p.add_argument("--t2-rigid", choices=["auto", "always", "never"], default="auto")
+    # site-specific options (defaults = the UC Davis recipe); see site_configs.json
+    p.add_argument("--crop-head-mm", type=float, default=0.0,
+                   help="keep only this many mm below the top of the head in the T1w (cuts neck/body "
+                        "that can pull the registration); 0 = off")
+    p.add_argument("--mask-thr", type=float, default=0.5, help="threshold of the warped NMT brain-mask probability")
+    p.add_argument("--mask-erode-mm", type=float, default=0.0, help="erode the brain mask by this many mm")
+    p.add_argument("--mask-drop-bright", type=float, default=0.0,
+                   help="drop mask voxels brighter than this x the 99th percentile of the deep brain in the "
+                        "N4 head T1w (extracerebral fat/marrow); 0 = off")
+    p.add_argument("--min-nmt-r", type=float, default=0.5,
+                   help="auto-check: minimum correlation of the warped NMT head with the T1w in the brain")
+    p.add_argument("--mask-from", help="brain mask made elsewhere (e.g. nBEST brain_mask/<sub>_T1w.nii.gz) on the raw "
+                   "T1w grid. Replaces stages 03-04's NMT registration: stage 03 is skipped and the brain->NMT "
+                   "affine of stage 06 starts from the brains' centres of mass")
     p.add_argument("--force", action="store_true")
     p.add_argument("--stop-after", type=int, default=9, help="stop after this stage number")
     return p.parse_args()
@@ -125,6 +142,68 @@ def largest_component_filled(mask):
     sizes = ndimage.sum(mask, lab, index=np.arange(1, n + 1))
     out = lab == (int(np.argmax(sizes)) + 1)
     return ndimage.binary_fill_holes(out)
+
+
+def crop_head(src, dst, keep_mm, margin_mm=3.0):
+    """Keep keep_mm below the top of the head (superior-most voxel of the largest bright component)."""
+    img = nib.load(src)
+    d = np.asarray(img.dataobj, np.float32)
+    pos = d[d > 0]
+    head = d > 0.1 * (np.percentile(pos, 99) if pos.size else 1.0)
+    head = largest_component_filled(ndimage.binary_opening(head, iterations=2))
+    ax = int(np.argmax(np.abs(img.affine[:3, :3])[2]))      # voxel axis closest to superior
+    up = img.affine[2, ax] > 0
+    z = np.argwhere(head)[:, ax]
+    top = int(z.max() if up else z.min())
+    zoom = float(img.header.get_zooms()[ax])
+    n, m = int(round(keep_mm / zoom)), int(round(margin_mm / zoom))
+    lo, hi = (max(0, top - n), min(d.shape[ax], top + m + 1)) if up else (max(0, top - m), min(d.shape[ax], top + n + 1))
+    sl = [slice(None)] * 3
+    sl[ax] = slice(lo, hi)
+    out = img.slicer[tuple(sl)]
+    nib.save(out, dst)
+    return {"axis": ax, "kept_voxels": [lo, hi], "of": int(d.shape[ax]), "kept_mm": round((hi - lo) * zoom, 1)}
+
+
+def head_top_point(path, slab_mm):
+    """Physical (LPS) point: x/y = centre of the binary head mask in the upper slab_mm of the head,
+    z = slab centre. Binary, so a bright scalp or a bias field does not pull it."""
+    img = nib.as_closest_canonical(nib.load(path))  # RAS voxel axes
+    d = np.asarray(img.dataobj, np.float32)
+    # Otsu on log intensity: a x3 bias / bright scalp on one side barely moves it,
+    # unlike a fraction of the 99th percentile
+    p99 = float(np.percentile(d[d > 0], 99))
+    v = d[d > 1e-3 * p99]  # ignore interpolation/zero-fill residue near 0
+    thr = float(np.exp(otsu_threshold(np.log(np.minimum(v, p99)))))
+    head = d > thr
+    head = largest_component_filled(ndimage.binary_opening(head, iterations=2))
+    zoom = float(img.header.get_zooms()[2])
+    zs = np.where(head.any((0, 1)))[0]
+    top = int(zs.max())
+    lo = max(0, top - int(round(slab_mm / zoom)))
+    idx = np.argwhere(head[:, :, lo:top + 1]) + np.array([0, 0, lo])
+    c = idx.mean(0)
+    ras = (img.affine @ np.r_[c, 1])[:3]
+    info = {"thr": float(f"{thr:.4g}"), "top_vox": top, "slab": [lo, top], "centre_ras": np.round(ras, 2).tolist(),
+            "head_touches_top_of_fov": bool(top >= head.shape[2] - 2)}
+    if info["head_touches_top_of_fov"]:
+        print(f"    WARNING {os.path.basename(path)}: head reaches the top of the field of view, --init top is unreliable")
+    return ras * np.array([-1, -1, 1]), info
+
+
+def otsu_threshold(x, bins=256):
+    hist, edges = np.histogram(x, bins=bins)
+    mids = (edges[:-1] + edges[1:]) / 2
+    w0 = np.cumsum(hist); w1 = w0[-1] - w0
+    m0 = np.cumsum(hist * mids) / np.maximum(w0, 1)
+    m1 = ((hist * mids).sum() - np.cumsum(hist * mids)) / np.maximum(w1, 1)
+    return float(mids[np.argmax(w0 * w1 * (m0 - m1) ** 2)])
+
+
+def write_itk_translation(path, t_lps):
+    from scipy.io import savemat
+    savemat(path, {"AffineTransform_double_3_3": np.r_[np.eye(3).ravel(), np.asarray(t_lps, float)][:, None],
+                   "fixed": np.zeros((3, 1))}, format="4")
 
 
 def read_itk_affine(path):
@@ -215,7 +294,14 @@ class Prep:
         self.mpath = self.p("manifest.json")
         self.m = json.load(open(self.mpath)) if os.path.exists(self.mpath) else {}
         self.m.setdefault("stages", {})
-        self.m.update(subject=a.sub, inputs={"T1w": self.t1, "T2w": self.t2}, nmt=self.nmt,
+        inputs = {"T1w": self.t1, "T2w": self.t2}
+        if a.crop_head_mm > 0:  # the cropped T1w becomes the native grid of everything downstream
+            cropped = self.p("native", "T1w_input_cropped.nii.gz")
+            if a.force or not os.path.exists(cropped):
+                self.m["head_crop"] = crop_head(self.t1, cropped, a.crop_head_mm)
+            inputs = {"T1w": cropped, "T2w": self.t2, "T1w_uncropped": self.t1}
+            self.t1 = cropped
+        self.m.update(subject=a.sub, inputs=inputs, nmt=self.nmt,
                       params={k: v for k, v in vars(a).items() if k not in ("t1", "t2")},
                       human_reference=HUMAN_REF)
         self.threads = os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "8")
@@ -307,16 +393,26 @@ class Prep:
             self.downsample(f["t1_n4head"], f["t1_n4head_reg"], key)
 
     def s03_nmt_to_native(self, key):
+        if self.a.mask_from:
+            return {"skipped": f"brain mask from --mask-from {self.a.mask_from}"}
         f, pre = self.f, self.f["nmt2nat"]
         if self.done(pre + "0GenericAffine.mat", pre + "1Warp.nii.gz"):
-            return
+            return self._nmt_fit(key) if os.path.exists(pre + "Warped.nii.gz") else {}
         fixed, moving = f["t1_n4head_reg"], self.nmt["head_reg"]
         # dilated NMT brain mask on the moving grid, to focus SyN on the brain
         mdil = pre + "nmt_brainmask_dil.nii.gz"
         self.apply(self.nmt["mask_reg"], moving, mdil, [], "NearestNeighbor", key)
         rad = max(1, int(round(3.0 / float(nib.load(moving).header.get_zooms()[0]))))
         self.run(["ImageMath", 3, mdil, "MD", mdil, rad], key)
-        if self.a.init == "antsai":
+        init_info = {}
+        if self.a.init == "top":
+            pf, inf_f = head_top_point(fixed, self.a.top_slab_mm)
+            pm, inf_m = head_top_point(moving, self.a.top_slab_mm)
+            # ANTs initial transforms map fixed-space points to moving space: x -> x + (pm - pf)
+            write_itk_translation(pre + "init.mat", pm - pf)
+            init = pre + "init.mat"
+            init_info = {"init_top": {"subject": inf_f, "nmt": inf_m, "translation_lps_mm": np.round(pm - pf, 2).tolist()}}
+        elif self.a.init == "antsai":
             self.run(["antsAI", "-d", 3, "-v", 1, "-m", f"Mattes[{fixed},{moving},32,Regular,0.25]",
                       "-t", "Rigid[0.1]", "-s", "[20,0.12]", "-g", "[5,0x0x0]", "-p", 0, "-c", 10,
                       "-o", pre + "init.mat"], key)
@@ -331,15 +427,49 @@ class Prep:
                   "-t", "Affine[0.1]", "-m", f"MI[{fixed},{moving},1,32,Regular,0.25]", *lin, "-x", "[NULL,NULL]",
                   "-t", "SyN[0.1,3,0]", "-m", f"CC[{fixed},{moving},1,3]",
                   "-c", "[100x70x30,1e-6,10]", "-f", "4x2x1", "-s", "2x1x0vox", "-x", f"[NULL,{mdil}]"], key)
+        return {**init_info, **self._nmt_fit(key)}
+
+    def _nmt_fit(self, key):
+        """Correlation of the warped NMT head with the subject's T1w inside the warped NMT brain
+        mask: low values flag a registration that locked onto the wrong structure."""
+        f, pre = self.f, self.f["nmt2nat"]
+        fixed = f["t1_n4head_reg"]
+        mk = pre + "fitmask_tmp.nii.gz"
+        self.apply(self.nmt["mask_reg"], fixed, mk, [pre + "1Warp.nii.gz", pre + "0GenericAffine.mat"],
+                   "NearestNeighbor", key)
+        _, a_ = load(fixed)
+        _, b_ = load(pre + "Warped.nii.gz")
+        _, m_ = load(mk, np.uint8)
+        os.remove(mk)
+        m_ = m_ > 0
+        r = float(np.corrcoef(a_[m_], b_[m_])[0, 1]) if m_.sum() > 100 else float("nan")
+        return {"nmt_registration_r": round(r, 4)}
 
     def s04_mask(self, key):
         f, pre = self.f, self.f["nmt2nat"]
-        if not self.done(f["mask"]):
+        if self.a.mask_from:
+            if not self.done(f["mask"]):
+                from nibabel.processing import resample_from_to
+                ref, src = nib.load(self.t1), nib.load(self.a.mask_from)
+                same = src.shape[:3] == ref.shape[:3] and np.allclose(src.affine, ref.affine, atol=1e-3)
+                mv = np.asarray(src.dataobj) if same else np.asarray(resample_from_to(src, ref, order=0).dataobj)
+                save_like(largest_component_filled(mv > 0), ref, f["mask"], np.uint8)
+                self.m["mask_source"] = {"file": self.a.mask_from, "same_grid_as_T1w": bool(same)}
+        elif not self.done(f["mask"]):
             prob = self.p("native", "brain_mask_prob.nii.gz")
             self.apply(self.nmt["mask"], self.t1, prob, [pre + "1Warp.nii.gz", pre + "0GenericAffine.mat"],
                        "Linear", key)
             pimg, pv = load(prob)
-            mask = largest_component_filled(pv > 0.5)
+            mask = largest_component_filled(pv > self.a.mask_thr)
+            zoom = float(min(pimg.header.get_zooms()[:3]))
+            if self.a.mask_drop_bright > 0:
+                _, head = load(f["t1_n4head"])
+                deep = ndimage.binary_erosion(mask, iterations=max(1, int(round(4.0 / zoom))))
+                ref = np.percentile(head[deep], 99) if deep.any() else np.percentile(head[mask], 99)
+                mask = largest_component_filled(mask & (head <= self.a.mask_drop_bright * ref))
+            if self.a.mask_erode_mm > 0:
+                mask = largest_component_filled(
+                    ndimage.binary_erosion(mask, iterations=max(1, int(round(self.a.mask_erode_mm / zoom)))))
             save_like(mask, pimg, f["mask"], np.uint8)
             os.remove(prob)
         if not self.done(f["t1_brain"]):
@@ -363,8 +493,32 @@ class Prep:
         applied_flag = self.p("xfm", "t2rigid_APPLIED")
         if self.a.force and os.path.exists(applied_flag):
             os.remove(applied_flag)
+        head_init = self.p("xfm", "t2head_0GenericAffine.mat")
         if not self.done(f["t2_on_t1"], f["t2_fov"]):
+            if os.path.exists(head_init) and self.a.force:
+                os.remove(head_init)
             self._t2_to_t1(t2_transforms, key)
+            _, mv0 = load(f["mask"], np.uint8)
+            _, fov0 = load(f["t2_fov"], np.uint8)
+            cov0 = float((fov0[mv0 > 0] > 0).mean())
+            info["t2_header_coverage_of_brain"] = round(cov0, 4)
+            if cov0 < 0.9:
+                # T2w and T1w headers do not put the two scans in the same place (animal moved
+                # between scans, or a different scanner origin): whole-head rigid registration first,
+                # started from the centres of mass, then the usual brain-level refinement
+                print(f"    T2w header covers only {cov0:.0%} of the brain: whole-head T2w->T1w rigid registration",
+                      flush=True)
+                self.run(["antsRegistration", "-d", 3, "-v", 1, "--float", 1, "-o", f"[{self.p('xfm', 't2head_')}]",
+                          "-n", "Linear", "-w", "[0.005,0.995]", "-r", f"[{f['t1_n4head']},{self.t2},1]",
+                          "-t", "Rigid[0.1]", "-m", f"MI[{f['t1_n4head']},{self.t2},1,32,Regular,0.25]",
+                          "-c", "[1000x500x250,1e-6,10]", "-f", "4x2x1", "-s", "2x1x0vox"], key)
+                self._t2_to_t1([head_init], key)
+        if os.path.exists(head_init):
+            t2_transforms = [head_init]
+            _, mv0 = load(f["mask"], np.uint8)
+            _, fov0 = load(f["t2_fov"], np.uint8)
+            info["t2_head_init"] = head_init
+            info["t2_coverage_after_head_init"] = round(float((fov0[mv0 > 0] > 0).mean()), 4)
         if not self.done(f["t2_brain"]):
             self._t2_n4(key)
         rigid_mat = f["t2rig"] + "0GenericAffine.mat"
@@ -391,7 +545,7 @@ class Prep:
                     t2_rigid_threshold_p95_mm=half_vox, t2_rigid_applied=bool(use))
         if use and not os.path.exists(applied_flag):
             print("    T2w->T1w rigid correction exceeds half a voxel: re-resampling T2w with it", flush=True)
-            self._t2_to_t1([rigid_mat], key)
+            self._t2_to_t1(t2_transforms + [rigid_mat], key)  # rigid (listed last) acts first on T1w points
             self._t2_n4(key)
             open(applied_flag, "w").write(rigid_mat + "\n")
         _, fov = load(f["t2_fov"], np.uint8)
@@ -428,7 +582,9 @@ class Prep:
         if not self.done(aff):
             lin = ["-c", "[1000x500x250,1e-6,10]", "-f", "4x2x1", "-s", "2x1x0vox"]
             self.run(["antsRegistration", "-d", 3, "-v", 1, "--float", 1, "-o", f"[{pre},{pre}Warped.nii.gz]",
-                      "-n", "Linear", "-u", 0, "-w", "[0.005,0.995]", "-r", f["nmt2nat"] + "0GenericAffine.mat",
+                      "-n", "Linear", "-u", 0, "-w", "[0.005,0.995]",
+                      "-r", (f"[{f['t1_brain_reg']},{self.nmt['ss_reg']},1]" if self.a.mask_from
+                             else f["nmt2nat"] + "0GenericAffine.mat"),
                       "-t", "Rigid[0.1]", "-m", f"MI[{f['t1_brain_reg']},{self.nmt['ss_reg']},1,32,Regular,0.25]", *lin,
                       "-t", "Affine[0.1]", "-m", f"MI[{f['t1_brain_reg']},{self.nmt['ss_reg']},1,32,Regular,0.25]", *lin],
                      key)
@@ -528,7 +684,8 @@ class Prep:
         head = canon(f["t1_n4head"])
         qc_figure(self.p("qc", "qc_01_brain_mask.png"),
                   [{"img": head, "label": "T1w N4 + brain mask", "contour": mask}], c,
-                  f"{sub}: NMT-derived brain mask on native T1w (red)")
+                  f"{sub}: " + ("brain mask from " + os.path.basename(self.a.mask_from) if self.a.mask_from
+                               else "NMT-derived brain mask") + " on native T1w (red)")
         t1b, t2b = canon(f["t1_brain"]), canon(f["t2_brain"])
         level = float(np.percentile(t1b[mask], 60))
         qc_figure(self.p("qc", "qc_02_t2_alignment.png"),
@@ -556,6 +713,8 @@ class Prep:
             "brain_volume_60_to_130_ml": bool(60 <= (g("04_mask", "brain_volume_ml") or 0) <= 130),
             "t2_fov_covers_brain_99.5pct": bool((g("05_t2", "t2_fov_coverage_of_brain") or 0) >= 0.995),
             "grid_margin_at_least_2_vox": bool((g("06_grid", "grid_min_margin_vox") or -1) >= 2),
+            **({} if self.a.mask_from else {f"nmt_registration_r_at_least_{self.a.min_nmt_r}":
+                bool((g("03_nmt_to_native", "nmt_registration_r") or 0) >= self.a.min_nmt_r)}),
             "fast_label_order_csf_gm_wm": bool(g("07_fast", "fast_label_order_ok")),
         }
         self.m["auto_checks"] = checks
