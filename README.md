@@ -1,6 +1,6 @@
 # Synthetic T2w for macaque MRI: multi-site GAN-MAT for T1w/T2w myelin mapping
 
-This repository adapts **GAN-MAT** (Park et al., *NeuroImage* 2024), a 3D pix2pix generator that synthesises T2w from T1w, from human to **rhesus macaque**, and tests whether the synthetic T2w is good enough for **T1w/T2w myelin mapping** when only a T1w was acquired. The model is fine-tuned from the human weights on several PRIME-DE sites at once; the earlier UC Davis-only model is kept as a benchmark.
+This repository adapts **GAN-MAT** (Park et al., *NeuroImage* 2024), a 3D pix2pix generator that synthesises T2w from T1w, from human to **rhesus macaque**, and tests whether the synthetic T2w is good enough for **T1w/T2w myelin mapping** when only a T1w was acquired. The human model is fine-tuned on several PRIME-DE sites at once; the earlier UC Davis-only model (`official_long200_sharedF`) is the benchmark.
 
 **Main findings** (39 macaques, 6 sites, site-stratified 5-fold cross-validation; every animal is predicted by a model that never saw it):
 
@@ -9,30 +9,98 @@ This repository adapts **GAN-MAT** (Park et al., *NeuroImage* 2024), a 3D pix2pi
 3. **Single animals.** Synthetic vs own real map: median r 0.77 (10–90 % range 0.53–0.85); stable at UC Davis (0.80 ± 0.03) and mssm2 (0.86 ± 0.04), lowest at MADI (0.56 ± 0.13), whose T1w is noisy.
 4. **The ratio needs a shared bias field.** Correcting T1w and T2w with separate N4 fields removes the myelin pattern (r 0.08 with Yerkes19); the training target is therefore the T2w divided by the T1w's own N4 field.
 
-Model weights and imaging data are not included.
+Model weights, imaging data and the nBEST code are not included.
 
 ## Data
 
-PRIME-DE, 45 usable animals: UC Davis 19, MADI@700 8, Mount Sinai Philips (mssm1) 5, Mount Sinai Siemens (mssm2) 5, AMU 3, SBRI 3, McGill 2. Excluded: one FLAIR "T2w" (AMU 032213) and one animal with no grid margin (m06); for the cross-validation also 032207 (T1w and T2w from different sessions) and m03 (residual bias in the reference T2w). McGill is used for training only.
+PRIME-DE, 45 usable animals: UC Davis 19, MADI@700 8, Mount Sinai Philips (mssm1) 5, Mount Sinai Siemens (mssm2) 5, AMU 3, SBRI 3, McGill 2. T2w echo times range from 305 to 561 ms. Excluded: one FLAIR "T2w" (AMU 032213) and one animal with no grid margin (m06); for the cross-validation also 032207 (T1w and T2w from different sessions) and m03 (residual bias in the reference T2w). McGill is used for training only.
 
 ## Pipeline
 
-| Step | Script | What it does |
-|---|---|---|
-| Add a site | `17_add_site.py` | scans a BIDS folder, reads each T2w's TE, writes `derivatives/nbest/subjects.tsv` |
-| Preprocess | `13_nbest_pipeline.sh` | nBEST brain extraction → `04_preprocess.py --mask-from` (N4, FAST, 0.3 mm grid) → `04b_shared_bias_target.py` (target = T2w / T1w's N4 field) |
-| NMT registration | `04r_nmt_register.py` | NMT → animal SyN, used to bring the Yerkes19 surfaces into each animal |
-| Split | `18_make_split.py --kfold 5` | site-stratified folds; every animal is tested once |
-| Fine-tune | `07_finetune.py --te-channel --site-balance sqrt` | FAST 3-class input + constant TE channel (TE − 400)/150; site-balanced sampling |
-| Evaluate | `19_eval_multisite.py`, `20_check_cv_eval.py` | native-space MAE vs the benchmark and inverted T1w; consistency checks |
-| Myelin maps | `13_myelin_hcp_style.py` | Glasser & Van Essen 2011 style: Gaussian-weighted ribbon voxels, ±1 SD outlier rejection, raw T1w / raw T2w |
-| Profile features | `10_myelin.py` | GAN-MAT style: 14 equivolumetric depths, moments, MPC, gradient 1; CHARM level 5 (159 parcels), 1000 spins |
-| QC | `10c_reference_check.py`, `10d_surface_shift_check.py` | agreement with Yerkes19 MyelinMap_BC; depth shift of the warped surfaces |
+All scripts are in `scripts/`; copy `ganmat_env.example.sh` to `ganmat_env.sh`, set the paths and `source` it first. External tools: ANTs, FSL (FAST), the NMT v2.1 template, GAN-MAT's released `model.pth`, and nBEST run through Singularity.
 
-Myelin maps for all cross-validation animals (`$YERKES_DIR` = Yerkes19 v1.2 32k_fs_LR folder):
+### 1. Collect the subjects — `17_add_site.py`
+
+For each site's BIDS folder: finds the T1w and the T2w of the same session, reads the T2w echo time from its json (or `--te-ms`), drops FLAIR / short-TE images, and adds the animals to `derivatives/nbest/subjects.tsv` (subject, site, TE, include flag).
 
 ```bash
-source scripts/ganmat_env.sh
+python scripts/17_add_site.py --site mssm2 --root $SITE_BIDS_DIR      # the site's BIDS folder (contains sub-*)
+```
+
+### 2. Brain extraction with nBEST — `13_nbest_pipeline.sh` (steps 1–2)
+
+The raw whole-head T1w of every animal is passed to **nBEST** (nnU-Net, brain-extraction model only, task 509, `3d_fullres`), which returns a brain mask. nBEST replaces our earlier mask from a warped NMT template, which failed on sites whose head position or field of view differs from UC Davis. Only the mask is used; nBEST is not trained further.
+
+### 3. Preprocessing — `04_preprocess.py --mask-from <nBEST mask>`
+
+Per animal, in its own T1w voxel grid ("native"):
+
+1. **N4** bias correction of the whole-head T1w.
+2. **Brain mask** = the nBEST mask (largest component, holes filled); a second N4 of the T1w inside it.
+3. **T2w → T1w**: the T2w is placed on the T1w grid (rigid ANTs check; when the headers cover less than 90 % of the brain, a whole-head rigid registration is used as the start).
+4. **Model grid**: a 12-DOF brain-to-brain affine to the NMT template, then resampling to **256³ voxels of 0.30 mm** (LAS), the size at which a macaque brain fills the grid like a human brain fills GAN-MAT's 0.8 mm MNI grid.
+5. **FAST** (FSL, 3 classes, no extra bias correction) on the T1w in that grid gives CSF, GM and WM masks. The network input is **three channels**, each holding the T1w intensity of its own tissue and zero elsewhere, exactly as GAN-MAT builds its input. Each channel is then z-scored with the tissue fractions of a human brain ("human-matched"), so that the smaller macaque white matter does not shift the values.
+6. **QC** figures and automatic checks (brain volume, T2w coverage, grid margin, FAST label order) in `manifest.json`.
+
+### 4. Training target — `04b_shared_bias_target.py`
+
+N4 corrects T1w and T2w with two different fields (F1, F2), and their ratio then carries the smooth field F2/F1, which erases the cortical myelin pattern. The target is therefore the **raw T2w divided by the T1w's own N4 field F1** (as in HCP's shared-field `T1w_restore`/`T2w_restore`), so that N4 T1w / target = raw T1w / raw T2w. It is resampled to the model grid and scaled to [−1, 1] as `2·T2/P99.9 − 1` (background −1, the generator's tanh range).
+
+### 5. Split — `18_make_split.py`
+
+Site-stratified 5-fold cross-validation: each fold holds out about one fifth of every site, so every animal is a test animal exactly once; the rest of each fold is split into training and validation animals.
+
+```bash
+python scripts/18_make_split.py --name ms_cv5 --kfold 5 --exclude sub-032207 sub-m03
+```
+
+### 6. Fine-tuning — `07_finetune.py`
+
+| Setting | Value |
+|---|---|
+| Network | GAN-MAT generator (3D U-Net, 8 levels), initialised from the human weights |
+| Input | 3 FAST channels + a 4th **echo-time channel**, a constant volume of (TE − 400)/150; its first-layer weights start at 0, so training starts exactly from the human model |
+| Target | shared-field T2w (step 4) |
+| Loss | L1 inside brain ∩ T2w field of view + 0.1 × L1 outside; generator only (no adversarial term) |
+| Sampling | **site-balanced**: a site is drawn with probability ∝ √(its training animals), then an animal of that site |
+| Optimiser | Adam (β 0.5, 0.999), lr 8·10⁻⁵ with cosine decay to 5 % |
+| Batch | 8 volumes by gradient accumulation (one 256³ volume in memory) |
+| Length | 200 epochs |
+| BatchNorm | frozen (human running statistics; affine weights trainable) |
+| Augmentation | left–right flip, integer shifts up to ±4 voxels |
+| Model selection | best mean validation MAE over sites |
+
+```bash
+for k in 0 1 2 3 4; do
+  python scripts/07_finetune.py --split $PROJECT_DIR/derivatives/e5/split_ms_cv5.json --fold $k \
+    --prep-root $PROJECT_DIR/derivatives/prep_nbest --target sharedF --te-channel \
+    --lr 8e-5 --batch-size 8 --epochs 200 --out-root $PROJECT_DIR/derivatives/e5 --tag ms_cv --resume
+done
+```
+
+### 7. Synthesis and evaluation — `05_e2_zeroshot.py`, `19_eval_multisite.py`
+
+The generator output is mapped from the model grid back to the animal's native T1w grid (inverse of the affine of step 3.4); the echo time asked for is the animal's own. Every written image is read back and checked. Each test animal is scored in native space against its shared-field T2w (MAE inside brain ∩ T2w field of view, each image P1–P99 normalised), and compared with the UC Davis benchmark.
+
+```bash
+for k in 0 1 2 3 4; do   # one fold at a time
+  python scripts/19_eval_multisite.py --split $PROJECT_DIR/derivatives/e5/split_ms_cv5.json --fold $k \
+    --checkpoint $PROJECT_DIR/derivatives/e5/ms_cv/split_ms_cv5_fold$k/ckpt_best.pth
+done
+python scripts/19_eval_multisite.py --split $PROJECT_DIR/derivatives/e5/split_ms_cv5.json \
+  --collect "$PROJECT_DIR/derivatives/e5/ms_cv/split_ms_cv5_fold*/test_eval/per_subject.csv" \
+  --out-root $PROJECT_DIR/derivatives/e5/ms_cv/cv_summary
+python scripts/20_check_cv_eval.py
+```
+
+### 8. Myelin analysis — `13_myelin_hcp_style.py`, `10_myelin.py`
+
+* **Surfaces**: Yerkes19 white and pial surfaces are carried into each animal through Yerkes19 → NMT (one fixed registration, reused for all runs) and NMT → animal (`04r_nmt_register.py`).
+* **Myelin maps** (`13_myelin_hcp_style.py`, after Glasser & Van Essen 2011): ratio = raw T1w / raw T2w (real) or N4 T1w / synthetic T2w; each vertex averages the cortical-ribbon voxels around it with a Gaussian weight (FWHM 2 mm) after rejecting voxels beyond ±1 SD; each map is divided by its cortical mean, smoothed (2 mm) and averaged.
+* **Profile features** (`10_myelin.py`, as GAN-MAT): 14 equivolumetric depths; per CHARM level-5 parcel (159) the profile mean, SD, skewness, kurtosis; microstructural profile covariance (MPC) and its first diffusion-map gradient; 1000 spin permutations.
+* **QC**: `10c_reference_check.py` (agreement with the published Yerkes19 MyelinMap_BC), `10d_surface_shift_check.py` (depth shift between two surface sets).
+
+```bash
 S=$PROJECT_DIR/derivatives/e5/split_ms_cv5.json
 PAT="$PROJECT_DIR/derivatives/e5/ms_cv/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/synthT2w_fast_human_matched_native.nii.gz"
 H="--yerkes-dir $YERKES_DIR --splits $S --prep-root $PROJECT_DIR/derivatives/prep_nbest \
@@ -52,15 +120,15 @@ python scripts/13_myelin_hcp_style.py $H --group --show real_hcp E3_n4T1
 
 Brain MAE (native space, P1–P99 normalised), mean per site:
 
-| Site (n) | Multi-site model | UC Davis benchmark | Inverted T1w |
+| Site (n) | Multi-site model | UC Davis benchmark | Multi-site better |
 |---|---|---|---|
-| UC Davis (18) | **0.082** | 0.099 | 0.142 |
-| mssm2 (5, TE 539 ms) | **0.101** | 0.184 | 0.186 |
-| mssm1 (4) | **0.119** | 0.131 | 0.184 |
-| SBRI (3) | 0.115 | 0.113 | 0.199 |
-| MADI (6) | 0.124 | 0.117 | 0.164 |
-| AMU (3) | 0.128 | 0.113 | 0.162 |
-| All animals | **0.101** | 0.118 | 0.161 |
+| UC Davis (18) | **0.082** | 0.099 | 18/18 |
+| mssm2 (5, TE 539 ms) | **0.101** | 0.184 | 5/5 |
+| mssm1 (4) | **0.119** | 0.131 | 3/4 |
+| SBRI (3) | 0.115 | 0.113 | 2/3 |
+| MADI (6) | 0.124 | 0.117 | 3/6 |
+| AMU (3) | 0.128 | 0.113 | 0/3 |
+| All animals | **0.101** | 0.118 | 31/39 |
 
 ### Myelin maps
 
