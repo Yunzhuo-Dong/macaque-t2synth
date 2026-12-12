@@ -36,8 +36,8 @@ Usage:
     "$VENV_PY" 10_myelin.py --group --yerkes-dir "$Y"
   multi-site cross-validation (18_make_split.py --kfold 5, 07 per fold, 19_eval_multisite.py per fold):
     S=$PROJECT_DIR/derivatives/e5/split_ms_cv5.json
-    PAT="$PROJECT_DIR/derivatives/e5/ms_cv/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/synthT2w_fast_human_matched_native.nii.gz"
-    COMMON="--splits $S --prep-root $PROJECT_DIR/derivatives/prep_nbest --out-root $PROJECT_DIR/derivatives/myelin_ms --no-lut --yerkes-dir $Y"
+    PAT="$PROJECT_DIR/derivatives/e5/ms_cv5/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/synthT2w_fast_human_matched_native.nii.gz"
+    COMMON="--splits $S --prep-root $PROJECT_DIR/derivatives/prep_nbest --out-root $PROJECT_DIR/derivatives/myelin_cv5 --no-lut --yerkes-dir $Y"
     "$VENV_PY" 10_myelin.py $COMMON --prepare
     "$VENV_PY" 10_myelin.py $COMMON --list-subs | xargs -P 4 -I{} "$VENV_PY" 10_myelin.py $COMMON --synth-pattern "$PAT" --subs {}
     "$VENV_PY" 10_myelin.py $COMMON --group
@@ -112,7 +112,7 @@ def parse_args():
                    "uses the ensemble synthetic T2w; group stage compares against the UC Davis template")
     p.add_argument("--synth-pattern", help="path of each subject's out-of-sample synthetic T2w, with {fold} and "
                    "{sub}, e.g. a multi-site cross-validation (18_make_split.py --kfold, 19_eval_multisite.py): "
-                   ".../e5/ms_cv/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/" + SYNTH)
+                   ".../e5/ms_cv5/split_ms_cv5_fold{fold}/test_eval/ms/{sub}/" + SYNTH)
     p.add_argument("--force", action="store_true")
     return p.parse_args()
 

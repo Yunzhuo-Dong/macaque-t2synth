@@ -3,8 +3,7 @@
 
 For the test subjects of a split from 18_make_split.py, runs 05_e2_zeroshot.py (native space,
 brain mask and 'core' mask, sharedF target) with
-  MS      the multi-site model, asked for each subject's own T2w echo time
-  MS307   the same model asked for TE 307 ms (UC Davis-like output; shows what the TE channel does)
+  MS      the multi-site model
   BENCH   the UC Davis-only benchmark (e3/<bench-tag>): for a UC Davis subject the fold whose test
           set held it (never trained on it), for every other subject fold 0
 and summarises MAE / PSNR / Pearson r / SSIM per site and over sites (each site weighted once).
@@ -12,8 +11,8 @@ Writes <out-root>/per_subject.csv, per_site.csv.
 
 Usage:
     source ganmat_env.sh
-    "$VENV_PY" 19_eval_multisite.py --split $PROJECT_DIR/derivatives/e5/split_ms_v1.json \\
-        --checkpoint $PROJECT_DIR/derivatives/e5/<tag>/split_ms_v1/ckpt_best.pth
+    "$VENV_PY" 19_eval_multisite.py --split $PROJECT_DIR/derivatives/e5/split_ms_cv5.json --fold 0 \\
+        --checkpoint $PROJECT_DIR/derivatives/e5/ms_cv5/split_ms_cv5_fold0/ckpt_best.pth
 """
 import argparse
 import glob
@@ -51,7 +50,6 @@ def main():
     ap.add_argument("--bench-root", default=os.path.join(proj, "derivatives", "e3"))
     ap.add_argument("--bench-tag", default="official_long200_sharedF")
     ap.add_argument("--target", default="sharedF", choices=["sharedF", "n4"])
-    ap.add_argument("--canonical-te", type=float, default=307.0)
     ap.add_argument("--no-bench", action="store_true")
     ap.add_argument("--out-root", help="default: <checkpoint folder>/test_eval")
     ap.add_argument("--device")
@@ -83,15 +81,6 @@ def main():
     os.makedirs(out, exist_ok=True)
 
     frames = [run05(a, test, a.checkpoint, "MS", os.path.join(out, "ms"))]
-    meta = {}
-    try:
-        import torch
-        meta = torch.load(a.checkpoint, map_location="cpu", weights_only=False).get("meta", {})
-    except Exception:  # noqa: BLE001
-        pass
-    if meta.get("te_channel"):
-        frames.append(run05(a, test, a.checkpoint, "MS307", os.path.join(out, "ms_te307"),
-                            ["--te-ms", str(a.canonical_te)]))
     if not a.no_bench:
         bsp = sorted(glob.glob(os.path.join(a.bench_root, "splits_k*_seed*.json")))
         folds = json.load(open(bsp[0]))["folds"] if bsp else []
@@ -104,7 +93,7 @@ def main():
             frames.append(run05(a, subs, ck, "BENCH", os.path.join(out, "bench", f"fold{k}")))
 
     df = pd.concat([f for f in frames if len(f)], ignore_index=True)
-    keep = df["method"].str.match(r"^(MS|MS307|BENCH)_") | df["method"].str.startswith("E0_T1w_inverted")
+    keep = df["method"].str.match(r"^(MS|BENCH)_") | df["method"].str.startswith("E0_T1w_inverted")
     df = df[keep].copy()
     df["method"] = df["method"].str.replace(r"_fast_human_matched$", "", regex=True)
     df.loc[df["method"].str.startswith("E0_T1w_inverted"), "method"] = "inverted_T1w"
@@ -130,7 +119,7 @@ def summarise(df, a, site_of, out):
     subj["site"] = "ALL (subjects equal)"
     table = pd.concat([site, overall, subj], ignore_index=True)
     table.to_csv(os.path.join(out, "per_site.csv"), index=False, float_format="%.4f")
-    order = {"MS": 0, "MS307": 1, "BENCH": 2, "inverted_T1w": 3}
+    order = {"MS": 0, "BENCH": 1, "inverted_T1w": 2}
     for mask in ("brain", "core"):
         t = table[table["mask"] == mask].copy()
         t["o"] = t["method"].map(order)

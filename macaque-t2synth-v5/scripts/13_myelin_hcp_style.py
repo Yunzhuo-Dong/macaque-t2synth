@@ -9,9 +9,10 @@ FreeSurfer surfaces used in the literature; all subjects share the 32k_fs_LR ver
 correspondence, so group averaging needs no further surface registration.
 
 Myelin-style mapping, per subject, in native space (0.3 mm):
-  * ribbon = voxels inside the subject's pial and outside its white surface
-  * each vertex takes the ribbon voxels within one local cortical thickness (1-2.5 mm) of its
-    mid-thickness point, Gaussian-weighted with FWHM --fwhm-vox-mm (2 mm, as Autio 2020)
+  * ribbon = voxels inside the subject's pial and outside its white surface, built SEPARATELY
+    per hemisphere (prevents cross-hemisphere leakage across the medial wall)
+  * each vertex takes its own hemisphere's ribbon voxels within one local cortical thickness
+    (1-2.5 mm) of its mid-thickness point, Gaussian-weighted with FWHM --fwhm-vox-mm (2 mm, as Autio 2020)
   * within that neighbourhood, voxels deviating more than --outlier-sd weighted SDs are dropped
     (the +-1 SD outlier rule of Glasser & Van Essen 2011, applied locally)
   * each subject's map is divided by its own global cortical mean before group averaging
@@ -81,7 +82,7 @@ def parse_args():
     p.add_argument("--show", nargs="+", default=["real_hcp", "real_n4", "E3_n4T1", "LUT"])
     p.add_argument("--charm-level", type=int, default=5)
     p.add_argument("--force", action="store_true")
-    # 2026-12-06, multi-site CV (prep_nbest, e5/ms_cv)
+    # multi-site cross-validation (prep_nbest, e5/<tag>)
     p.add_argument("--synth-pattern", help="each subject's out-of-sample synthetic T2w, with {fold} and {sub}; "
                    "used for E3 (shared-field target: E3_n4T1 = N4 T1w / synthetic = raw T1w / raw T2w)")
     p.add_argument("--no-lut", action="store_true", help="leave out the T1w-only LUT control")
@@ -195,61 +196,72 @@ def run_subject(sub, a, sp, surf_nmt):
               "E3_n4T1": ("n4", "E3"), "LUT": ("n4", "LUT"), "zeroshot": ("n4", "zeroshot")}
     combos = {k: v for k, v in combos.items() if v[1] in T2}
 
-    # surfaces into native space, ribbon
-    surf = {}
-    ribbon = np.zeros(shape, bool)
+    # Per-hemisphere ribbon and KD-tree so medial-wall vertices never sample the opposite hemisphere
+    sigma = a.fwhm_vox_mm / 2.3548
+    vox = lambda X: (inv[:3, :3] @ X.T).T + inv[:3, 3]  # noqa: E731
+    result = {}
+    total_ribbon_vox = 0
+    eps_clip_counts = {k: 0 for k in T2}
     for h in ("lh", "rh"):
         w = points_nmt_to_native(surf_nmt[f"{h}_white"], xfm, os.path.join(out, f"_{h}_w_"), log)
         p = points_nmt_to_native(surf_nmt[f"{h}_pial"], xfm, os.path.join(out, f"_{h}_p_"), log)
         F = surf_nmt[f"{h}_F"]
-        vox = lambda X: (inv[:3, :3] @ X.T).T + inv[:3, 3]  # noqa: E731
-        ribbon |= inside_surface(vox(p), F, shape) & ~inside_surface(vox(w), F, shape)
-        surf[h] = (w, p)
-    ribbon &= brain & fov
-    rib_idx = np.argwhere(ribbon)
-    rib_xyz = (aff[:3, :3] @ rib_idx.T).T + aff[:3, 3]
-    tree = cKDTree(rib_xyz)
-    vals_vox = {}
-    for name, (k1, k2) in combos.items():
-        r = T1[k1][ribbon] / np.maximum(T2[k2][ribbon], a.eps)
-        vals_vox[name] = r.astype(np.float32)
-    sigma = a.fwhm_vox_mm / 2.3548
-
-    result = {}
-    for h, (w, p) in surf.items():
+        ribbon_h = inside_surface(vox(p), F, shape) & ~inside_surface(vox(w), F, shape) & brain & fov
+        n_rib = int(ribbon_h.sum())
+        total_ribbon_vox += n_rib
         mid = 0.5 * (w + p)
         rad = np.clip(np.linalg.norm(p - w, axis=1), *a.radius_mm)
         maps = {name: np.full(len(mid), np.nan, np.float32) for name in combos}
         nvox = np.zeros(len(mid), np.int32)
-        for c0 in range(0, len(mid), 2000):
-            c = slice(c0, min(c0 + 2000, len(mid)))
-            lists = tree.query_ball_point(mid[c], r=rad[c])
-            lens = np.array([len(l_) for l_ in lists])
-            nvox[c] = lens
-            if lens.sum() == 0:
-                continue
-            flat = np.fromiter((i for l_ in lists for i in l_), dtype=np.int64, count=int(lens.sum()))
-            gid = np.repeat(np.arange(len(lens)), lens)
-            d2 = np.sum((rib_xyz[flat] - mid[c][gid]) ** 2, 1)
-            wt = np.exp(-d2 / (2 * sigma ** 2))
-            n = len(lens)
-            for name, v in vals_vox.items():
-                x = v[flat]
-                sw = np.bincount(gid, wt, n)
-                mu = np.bincount(gid, wt * x, n) / np.maximum(sw, 1e-12)
-                sd = np.sqrt(np.bincount(gid, wt * (x - mu[gid]) ** 2, n) / np.maximum(sw, 1e-12))
-                keep = np.abs(x - mu[gid]) <= a.outlier_sd * np.maximum(sd[gid], 1e-9)
-                sk = np.bincount(gid, wt * keep, n)
-                m2 = np.bincount(gid, wt * x * keep, n) / np.maximum(sk, 1e-12)
-                m2[(lens == 0) | (sk <= 0)] = np.nan
-                maps[name][c] = m2
+
+        if n_rib > 0:
+            rib_idx = np.argwhere(ribbon_h)
+            rib_xyz = (aff[:3, :3] @ rib_idx.T).T + aff[:3, 3]
+            tree = cKDTree(rib_xyz)
+            for k_t2, arr_t2 in T2.items():
+                eps_clip_counts[k_t2] += int((arr_t2[ribbon_h] <= a.eps).sum())
+            vals_vox = {}
+            for name, (k1, k2) in combos.items():
+                r = T1[k1][ribbon_h] / np.maximum(T2[k2][ribbon_h], a.eps)
+                vals_vox[name] = r.astype(np.float32)
+
+            for c0 in range(0, len(mid), 2000):
+                c = slice(c0, min(c0 + 2000, len(mid)))
+                lists = tree.query_ball_point(mid[c], r=rad[c])
+                lens = np.array([len(l_) for l_ in lists])
+                nvox[c] = lens
+                if lens.sum() == 0:
+                    continue
+                flat = np.fromiter((i for l_ in lists for i in l_), dtype=np.int64, count=int(lens.sum()))
+                gid = np.repeat(np.arange(len(lens)), lens)
+                d2 = np.sum((rib_xyz[flat] - mid[c][gid]) ** 2, 1)
+                wt = np.exp(-d2 / (2 * sigma ** 2))
+                n = len(lens)
+                for name, v in vals_vox.items():
+                    x = v[flat]
+                    sw = np.bincount(gid, wt, n)
+                    mu = np.bincount(gid, wt * x, n) / np.maximum(sw, 1e-12)
+                    sd = np.sqrt(np.bincount(gid, wt * (x - mu[gid]) ** 2, n) / np.maximum(sw, 1e-12))
+                    keep = np.abs(x - mu[gid]) <= a.outlier_sd * np.maximum(sd[gid], 1e-9)
+                    sk = np.bincount(gid, wt * keep, n)
+                    m2 = np.bincount(gid, wt * x * keep, n) / np.maximum(sk, 1e-12)
+                    m2[(lens == 0) | (sk <= 0)] = np.nan
+                    maps[name][c] = m2
+
         for name, v in maps.items():
             result[f"{h}_{name}"] = v
         result[f"{h}_nvox"] = nvox
         result[f"{h}_thickness"] = np.linalg.norm(p - w, axis=1).astype(np.float32)
+
     np.savez_compressed(res_path, **result)
-    print(f"[{sub}] fold {fold}: ribbon {ribbon.sum()} voxels, median {int(np.median(result['lh_nvox']))} voxels/vertex, "
-          f"median thickness {np.median(result['lh_thickness']):.2f} mm, versions {list(combos)} "
+    clip_note = ""
+    if total_ribbon_vox > 0:
+        clipped = {k: round(v / total_ribbon_vox, 4) for k, v in eps_clip_counts.items() if v > 0}
+        if clipped:
+            clip_note = f", eps-clipped {clipped}"
+    print(f"[{sub}] fold {fold}: ribbon {total_ribbon_vox} voxels (lh+rh separated), "
+          f"median {int(np.median(result['lh_nvox']))} voxels/vertex, "
+          f"median thickness {np.median(result['lh_thickness']):.2f} mm, versions {list(combos)}{clip_note} "
           f"({time.time() - t0:.0f} s)", flush=True)
 
 
