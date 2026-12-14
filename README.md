@@ -8,12 +8,15 @@ This repository adapts **GAN-MAT** (Park et al., *NeuroImage* 2024), a 3D pix2pi
 2. **Myelin maps.** The group myelin map from synthetic T2w matches the one from real T2w (r = 0.959 vertex-wise, 0.971 parcel-wise) and the independent published Yerkes19 map (0.849; real T2w 0.873).
 3. **Single animals.** Synthetic vs own real map: median r 0.76 (10–90 % range 0.64–0.84); UC Davis 0.79 ± 0.03, mssm2 0.87 ± 0.04, lowest at MADI (0.61 ± 0.15), whose T1w is noisy.
 4. **The ratio needs a shared bias field.** Correcting T1w and T2w with separate N4 fields removes the myelin pattern (r 0.08 with Yerkes19); the training target is therefore the T2w divided by the T1w's own N4 field.
+5. **Unseen site (Princeton, 2 animals, a T2w contrast unlike every training site).** The synthetic T2w does not reproduce that site's contrast (brain MAE 0.26, benchmark 0.22, cross-validation 0.09–0.12), but its myelin map keeps the canonical pattern: r with Yerkes19 0.62 per animal, close to the real map's 0.65. Agreement with the animal's own real map drops to 0.48 (cross-validation median 0.76): on an unseen protocol most of the animal-specific information is lost.
 
 Model weights, imaging data and the nBEST code are not included.
 
 ## Data
 
 PRIME-DE, 45 usable animals: UC Davis 19, MADI@700 8, Mount Sinai Philips (mssm1) 5, Mount Sinai Siemens (mssm2) 5, AMU 3, SBRI 3, McGill 2. T2w echo times range from 305 to 561 ms. Excluded: one FLAIR "T2w" (AMU 032213) and one animal with no grid margin (m06); for the cross-validation also 032207 (T1w and T2w from different sessions) and m03 (residual bias in the reference T2w). McGill is used for training only.
+
+**External test site**, never used for training or model selection: PRIME-DE Princeton, 2 rhesus (sub-032144, sub-032145), Siemens Prisma 3T, session 1: T1w MPRAGE 0.5 mm and T2w SPACE 0.5 mm (TE 398 ms).
 
 ## Pipeline
 
@@ -110,6 +113,20 @@ bash scripts/24b_run_myelin.sh subjects   # all animals, then the consistency ch
 bash scripts/24b_run_myelin.sh group      # group statistics (all animals; UC Davis only)
 ```
 
+### 9. External site — `25_external_test.py`, `27_external_myelin.sh`
+
+The external animals go through steps 1–3 unchanged (`17_add_site.py`, `13_nbest_pipeline.sh`, `04r_nmt_register.py`). Each animal is then synthesised by all five cross-validation models (none saw the site) and by the UC Davis benchmark; the five synthetic images are averaged for the myelin maps. `25_external_test.py` refuses any animal that is in the split. `27_external_myelin.sh` runs step 8's `13_myelin_hcp_style.py` for these animals with the same fixed registration, and stops unless the Yerkes19 surfaces in NMT space are identical to those of the cross-validation run.
+
+```bash
+python scripts/17_add_site.py --site princeton --root $SITE_BIDS_DIR --te-ms 398   # jsons give "TE" instead of "EchoTime"
+bash scripts/13_nbest_pipeline.sh sub-032144 sub-032145
+python scripts/04r_nmt_register.py --subs sub-032144 sub-032145
+python scripts/25_external_test.py --site princeton --subs sub-032144 sub-032145
+VALIDATED=$PROJECT_DIR/derivatives/myelin_cv5 bash scripts/27_external_myelin.sh princeton sub-032144 sub-032145
+```
+
+Both Princeton brains (105 and 101 ml) are longer than the NMT shape after the 12-DOF affine and touched the front and back of the 0.30 mm grid (margin 0–1 voxel; the cross-validation animals already use 237–244 of the 256 voxels front to back). For these two, step 3 was re-run with `--grid-spacing 0.31 --force` (the command line from `prep_nbest/logs/commands.txt` plus that option), then `04b_shared_bias_target.py --force`. `26_grid_margin_check.py` reports brain volume, affine scale and grid margins per animal. Scores and myelin maps are computed in native space, at the animal's own resolution.
+
 ## Results
 
 ### Synthetic T2w
@@ -158,7 +175,33 @@ Group-level r of the profile features: mean 0.97, SD 0.97, kurtosis 0.90, gradie
 | Group: gradient | 0.96 | 0.96 | 0.88 |
 | Single subject: gradient | 0.87 ± 0.02 | — | 0.69 ± 0.28 (UC Davis 0.79 ± 0.06) |
 
-Mean, SD and kurtosis match GAN-MAT's same-site test; skewness and the gradient are lower. All our test sites were also seen in training, so this corresponds to GAN-MAT's same-site test; unseen sites are not yet tested.
+Mean, SD and kurtosis match GAN-MAT's same-site test; skewness and the gradient are lower. All cross-validation test sites were also seen in training, so these numbers correspond to GAN-MAT's same-site test; the unseen site follows.
+
+### Unseen site: Princeton
+
+**Its T2w contrast is unlike every training site** (`14_site_contrast_stats.py`, medians): T2w intensity is hardly predictable from T1w intensity (R² 0.03; training sites 0.08–0.28), grey–white contrast is weak (0.05, as at MADI) and CSF is barely brighter than grey matter (CSF/GM 1.04). The T2w is well aligned with the T1w (rigid check, 95th percentile displacement 0.12 and 0.17 mm), and the NMT → animal registration is good (Dice 0.986).
+
+**Synthetic T2w** (brain, native space, P1–P99 normalised):
+
+| | sub-032144 | sub-032145 | Cross-validation, mean per site |
+|---|---|---|---|
+| MAE, multi-site (mean of 5 fold models; range) | 0.238 (0.223–0.245) | 0.283 (0.269–0.298) | 0.086–0.119 |
+| MAE, UC Davis benchmark | 0.220 | 0.227 | 0.099–0.184 |
+| Pearson r, multi-site / benchmark | 0.51 / 0.46 | 0.51 / 0.46 | |
+
+The model returns a T2w in the contrast of the training sites, not Princeton's; that contrast cannot be inferred from the T1w, and the single-site benchmark is just as far off. The image error therefore measures the contrast mismatch more than anatomical error.
+
+**Myelin maps** (`27_external_myelin.sh`; synthetic = N4 T1w / mean synthetic T2w, the pre-specified method):
+
+| Pearson r | Princeton (2) | Cross-validation (39) |
+|---|---|---|
+| Real map vs Yerkes19, per animal (group) | 0.65 (0.71) | 0.56–0.78 per site (group 0.87) |
+| Synthetic map vs Yerkes19, per animal (group) | 0.62 (0.68) | group 0.85 |
+| Synthetic vs own real map, per animal, vertex / parcel | 0.48 / 0.63 | 0.74 / 0.79 |
+| Synthetic vs real, group of the animals | 0.55 | 0.96 |
+| Folding R² of the map, synthetic / real | 0.12 / 0.02 | synthetic 0.06 |
+
+The real Princeton T2w gives a valid myelin map (its agreement with Yerkes19 lies within the cross-validation sites' range). The synthetic map recovers nearly as much of the canonical pattern (0.62 vs 0.65), but less of what is specific to each animal (0.48 with its own map), and it follows cortical folding more than the real map does. With two animals these numbers describe the site, not a population estimate.
 
 ## Lessons
 
@@ -166,10 +209,13 @@ Mean, SD and kurtosis match GAN-MAT's same-site test; skewness and the gradient 
 - **Keep the Yerkes19 → NMT registration fixed.** Recomputing it moved the surfaces 0.24 mm deeper and turned the myelin map into sulcal stripes (UC Davis real map vs Yerkes19: 0.77 → 0.59 in the 14-depth map). `24b_run_myelin.sh` refuses to run without the fixed registration and stops if a new one appears.
 - **Maps with the HCP method, profiles with the GAN-MAT method.** The 14-depth average is more sensitive to surface placement.
 - **Run evaluations one at a time.** Parallel evaluations under memory pressure once wrote corrupt files; `05_e2_zeroshot.py` now reads back every image it writes.
+- **Check a new site's T2w contrast before reading its image error.** `14_site_contrast_stats.py` (T2w-from-T1w R², grey–white contrast, CSF/GM) shows whether a site is within the training range; outside it, judge the synthetic T2w by its myelin map rather than its MAE.
+- **Large brains can exceed the 256³ grid.** The automatic grid-margin check catches it; a slightly larger spacing (0.31 mm) for those animals only is enough.
 
 ## Open items
 
-- Test on sites not used for training (leave-one-site-out; external data such as KIZ): the network infers each site's contrast from the T1w, which may not carry over to an unseen scanner.
+- More unseen sites: Princeton has only 2 animals. The largest candidate is PRIME-DE Vanderbilt (21 rhesus, 0.5 mm T1w and T2w, data use agreement needed).
+- Reference points for single-animal agreement: a template that knows nothing about the animal (mean real map of the cross-validation animals), and a noise ceiling from repeated T1w scans (Princeton has 6 T1w per animal, 1 T2w).
 - MADI and SBRI are only on par with the benchmark.
 - Individual deviations against a same-site template.
 - Individual cortical surfaces (e.g. PREEMACS, NHP-FreeSurfer) instead of warped Yerkes19 surfaces.
